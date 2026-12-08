@@ -1,6 +1,6 @@
 """Masterflex REGLO pump controller: a PyQt6 GUI that drives the pump over EtherNet/IP."""
 
-__version__ = "1.4.1"
+__version__ = "2.0.0"
 
 import os
 import sys

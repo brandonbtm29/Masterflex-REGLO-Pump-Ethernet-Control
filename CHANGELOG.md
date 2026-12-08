@@ -7,6 +7,12 @@ the last, and changes that break existing settings or workflows bump the first.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-08
+
+The column-run release: a Scheduler tab that plans and follows a run of several columns on one
+pump for days or weeks, with cartridge swaps, a fraction log and an alarm for every stop that
+isn't a swap. Before the first long run, do the bench test in `docs/column-run-bench-test.md`.
+
 ### Added
 - **Scheduler tab for column runs**: several columns on one pump for days or weeks, each with its
   own fraction schedule loaded from CSV.
