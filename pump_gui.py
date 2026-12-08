@@ -41,8 +41,10 @@ import diagnostics
 import dispense
 import protocol as proto
 import runlog
+import scheduler_tab
 import settings_location
 import shortcuts
+import simpump
 import single_instance
 import updates
 
@@ -56,6 +58,8 @@ WINDOW_STATE_FILE = os.path.join(APP_DIR, "window_state.json")
 LOG_DIR = os.path.join(DATA_DIR, "Data")
 RUN_LOG = os.path.join(LOG_DIR, "run_log.csv")
 RUN_LOG_BACKUP = os.path.join(LOG_DIR, "run_log_backup.csv")
+COLUMN_RUNS_DIR = os.path.join(LOG_DIR, "Column runs")  # one folder per column run (scheduler_tab.py)
+SIMULATOR_NAMES = ("sim", "simulator")  # pump addresses that connect to simpump.SimulatedPump
 ASSETS = os.path.join(script_dir, "assets")
 APP_NAME = "Masterflex REGLO Pump Control"
 
@@ -821,14 +825,33 @@ class MasterflexPumpGUI(QMainWindow):
         self.alarm_banner.setStyleSheet(ALARM_STYLE)
         self.alarm_banner.setWordWrap(True)
         self.alarm_banner.hide()
-        main_layout.addWidget(self.alarm_banner)
+        alarm_row = QHBoxLayout()
+        alarm_row.setContentsMargins(0, 0, 0, 0)
+        alarm_row.addWidget(self.alarm_banner, 1)
+        # Shown with a column run's alarm (a stop that isn't a swap): see scheduler_tab.py.
+        self.alarm_silence_btn = QPushButton("Silence")
+        self.alarm_silence_btn.setToolTip(
+            "Stop the alarm sound (the message stays until the problem is fixed)"
+        )
+        self.alarm_silence_btn.clicked.connect(lambda: self.scheduler.silence())
+        self.alarm_silence_btn.hide()
+        alarm_row.addWidget(self.alarm_silence_btn)
+        self.alarm_resume_btn = QPushButton("Resume pump")
+        self.alarm_resume_btn.clicked.connect(lambda: self.scheduler.cmd_resume_pump())
+        self.alarm_resume_btn.hide()
+        alarm_row.addWidget(self.alarm_resume_btn)
+        main_layout.addLayout(alarm_row)
         self._pump_alarm = ""  # from the pump's status (head open, fault); set by update_dashboard
+        swap_bar_index = main_layout.count()  # the Scheduler's swap bar goes here, above the tabs
 
         # ---- SPLIT LAYOUT: settings on the left, readouts and logs on the right ----
         # A splitter, not fixed widths, so the window still works at its minimum size.
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.main_splitter.setChildrenCollapsible(False)
-        main_layout.addWidget(self.main_splitter, 1)
+        # Two tabs: the pump's own controls, and the Scheduler for column runs.
+        self.tabs = QTabWidget()
+        main_layout.addWidget(self.tabs, 1)
+        self.tabs.addTab(self.main_splitter, "Pump")
 
         # ---- LEFT PANEL ----
         scroll_area = QScrollArea()
@@ -1188,6 +1211,10 @@ class MasterflexPumpGUI(QMainWindow):
         # scaling make the left panel wider), or they'd overlap.
         self.setMinimumWidth(max(self.minimumWidth(), left_min + RIGHT_PANEL_MIN + 40))
         self.update_control_states()
+        # Column runs (scheduler_tab.py): the tab, and its swap bar above both tabs.
+        self.scheduler = scheduler_tab.SchedulerTab(self, COLUMN_RUNS_DIR, opener=open_path)
+        main_layout.insertWidget(swap_bar_index, self.scheduler.bar)
+        self.tabs.addTab(self.scheduler, "Scheduler")
 
     def _section_toggled(self, title, expanded):
         collapsed = set(self.config_data.get("collapsed_sections") or [])
@@ -1206,8 +1233,17 @@ class MasterflexPumpGUI(QMainWindow):
         self.start_stop_btn.setToolTip(tip or "Starts the pump, or stops it. Esc stops it at any time.")
 
     def refresh_alarm(self):
-        """Show the most urgent problem in the red banner, or hide it."""
-        if not self.connected:
+        """Show the most urgent problem in the red banner, or hide it. A column run's alarm (a
+        stop that isn't a swap) comes first, with Silence and Resume pump beside it."""
+        sched = getattr(self, "scheduler", None)
+        run_alarm = sched.alarm_text if sched else ""
+        if sched is not None:
+            self.alarm_silence_btn.setVisible(bool(run_alarm) and run_alarm != sched._alarm_silenced)
+            problem = sched.run.problem() if sched.active() else None
+            self.alarm_resume_btn.setVisible(bool(run_alarm) and problem in ("stopped", "fault", "head"))
+        if run_alarm:
+            text = f"⚠ Column run: {run_alarm}"
+        elif not self.connected:
             text = ""
         elif not self.link_ok:
             text = "⚠ No response from the pump. Retrying… In remote mode the pump stops by itself."
@@ -1218,7 +1254,14 @@ class MasterflexPumpGUI(QMainWindow):
 
     def busy_change_ok(self, what):
         """Changing ``what`` stops the pump. If it's running (or a program is), ask first.
-        True to go ahead (and the pump has been stopped), False to leave things as they were."""
+        True to go ahead (and the pump has been stopped), False to leave things as they were.
+        Never during a column run: stopping would stop every column."""
+        sched = getattr(self, "scheduler", None)
+        if sched is not None and sched.active():
+            self.log_error(
+                f"The {what} wasn't changed: a column run is going. End it on the Scheduler tab first."
+            )
+            return False
         busy = self.busy_reason()
         if not busy or not self.connected:
             return True
@@ -1408,6 +1451,15 @@ class MasterflexPumpGUI(QMainWindow):
         return order
 
     def closeEvent(self, event):
+        question = self.scheduler.close_question() if hasattr(self, "scheduler") else ""
+        if question and not self._confirm("Close the app?", question):
+            event.ignore()
+            return
+        if hasattr(self, "scheduler"):
+            self.scheduler.timer.stop()
+            if self.scheduler.active():
+                self.scheduler.run.touch(time.time())
+                self.scheduler._save()
         self._closing = True
         self.save_layout()
         self.save_all_settings()
@@ -1504,6 +1556,9 @@ class MasterflexPumpGUI(QMainWindow):
     def busy_reason(self):
         """Why restarting or updating now would interrupt something, in plain words; "" if it
         wouldn't. Restarting disconnects, and disconnecting stops the pump and any program."""
+        sched = getattr(self, "scheduler", None)
+        if sched is not None and sched.active():
+            return "A column run is going."
         if self.dispense.active:  # includes the pauses between dispenses, when the pump is still
             return "A Time/Volume program is running."
         if self.pump_running:
@@ -1667,6 +1722,17 @@ class MasterflexPumpGUI(QMainWindow):
 
     def toggle_connection(self):
         if self.connected:
+            sched = getattr(self, "scheduler", None)
+            if (
+                sched is not None
+                and sched.active()
+                and not self._confirm(
+                    "Disconnect?",
+                    "A column run is going. Disconnecting stops the pump (and every column) and nothing watches it "
+                    "until you connect again.\n\nDisconnect anyway?",
+                )
+            ):
+                return
             self.disconnect()
         else:
             self.connect()
@@ -1690,7 +1756,8 @@ class MasterflexPumpGUI(QMainWindow):
 
     def _connect_worker(self, target):
         try:
-            plc = PumpDriver(target)
+            # "sim" connects to a pretend pump (simpump.py), to try the app without one.
+            plc = simpump.SimulatedPump() if target.lower() in SIMULATOR_NAMES else PumpDriver(target)
             plc.open()
         except Exception as e:
             self.signals.connect_result_signal.emit(None, str(e) or type(e).__name__)
