@@ -50,6 +50,10 @@ any REGLO with Advanced Connectivity (models 78018-10, 78018-12, 78018-40 and si
   bed length, run number, or anything you add) that are written into each log row.
 - **Remembers your settings** between sessions, and can keep them in a synced folder so several
   computers share them.
+- **Scheduler tab for column runs**: several columns on one pump for days or weeks, each with
+  its own fraction schedule (from CSV). It plans every visit (cartridge changes included, kept
+  to staffed hours), warns before each swap, pauses the pump for it, keeps a fraction log, and
+  sounds an alarm for any stop that isn't a swap. See [Column runs](#column-runs-the-scheduler-tab).
 - **Firmware helper**: copies a firmware file you downloaded onto a USB drive and shows the
   update steps for the pump.
 - **Knows when it's out of date**: the version is shown bottom right and turns orange when a
@@ -128,6 +132,48 @@ In the app: enter the pump's IP address (or click the search button), click **Co
 | Version (bottom right) | Turns orange when a newer release exists; click it to get to Check for Updates |
 | ⚙ → Firmware | Copies a firmware file onto a USB drive and shows the pump's update steps |
 
+## Column runs (the Scheduler tab)
+
+For a run of several packed columns fed by this pump, one channel each, for days or weeks, with
+an SPE cartridge (or a bottle) on each outlet that someone swaps on a schedule. All channels
+share one motor, so every swap pauses every column. To try it without a pump, type `sim` as the
+pump address.
+
+1. **Setup page.** Name the run. Load each schedule CSV (**Load schedule CSV…**): a row per
+   fraction with its name and its start and end in hours after time zero (`fraction,start_h,end_h`,
+   or one `Elapsed (h)` column like `12–24`; a volume column is kept for the record). Then give
+   each column its pump channel, material, flow (mL/min), bed volume (mL) and schedule. Set the
+   **cartridge limit** (a fraction that would put more than this through one cartridge gets
+   cartridge changes inside it), the **staffed hours** (the changes the app adds go no later
+   than their end, so nobody has to come at night; 0 to 24 turns this off) and when to warn.
+2. **Calendar page.** Every visit, with the columns due and nights or weekends flagged. Move,
+   drop or add swaps here, before or during the run.
+3. **Start run…** (Run page) when the influent reaches the columns: time zero can be set back up
+   to a day. Starting the run doesn't start or stop the pump. The pump must be in Continuous mode.
+4. **Swaps.** The orange bar above the tabs warns 15 min before a visit and again when it's due,
+   with a sound and the taskbar flashing. Pick your name, press **Start swap** (in remote mode
+   the app pauses the pump; in local mode, pause it at the touchscreen), change the cartridges,
+   press **Done**. If Done isn't pressed within 5 min, the app runs the pump again by itself
+   (remote mode) and notes it in the log.
+5. **Stops that aren't swaps** (head opened, a fault, no answer, or the pump just stopped) put a
+   red message above the tabs with a sound every 15 s, plus **Silence** and **Resume pump**. An
+   open head is never resumed by the app. In remote mode the app starts the pump again by itself
+   after the link drops and comes back, or after the app restarts (a Setup option).
+6. **Log page.** One row per cartridge per column: fraction, cartridge, start and end, minutes
+   paused, estimated volume, the pump's volume counter at both ends, cumulative bed volumes, who
+   put it on and took it off, and notes (double-click to type).
+
+Everything is saved in `Data/Column runs/<run name>/` in the data folder as it happens:
+`run.json` (the state), `events.jsonl` (every swap, stop and edit), `fraction_log.csv` and
+`calendar.csv`. The app can be closed or the computer restarted: the run carries on from the same
+record, and the Run page says how long nobody was watching. While a run is going, the app won't
+change the mode, direction or flow unit, update itself or restart, and it asks before closing or
+disconnecting.
+
+Before the first long run, do the [bench test](docs/column-run-bench-test.md): it tells you
+whether to run the pump in local mode (the app watches) or remote mode (the app drives), and what
+the volume counter counts.
+
 ## Where files go
 
 The app keeps your **data** apart from the code:
@@ -194,6 +240,9 @@ the latest status on its own 100 ms timer, so a busy window can't delay a stop.
 | `settings_location.py` | Where settings live (shared with other lab apps) |
 | `single_instance.py` | Only one copy at a time (shared with other lab apps) |
 | `diagnostics.py` | Open Log Folder and Copy Diagnostics (shared with other lab apps) |
+| `colrun.py` | Column runs: schedules, the visit plan, swaps, stops and the fraction log (no Qt) |
+| `scheduler_tab.py` | The Scheduler tab and the swap bar |
+| `simpump.py` | The pretend pump that the address `sim` connects to |
 
 Three things about the REGLO make this different from talking to a PLC:
 

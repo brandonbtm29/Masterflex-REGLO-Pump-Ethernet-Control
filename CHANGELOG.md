@@ -7,6 +7,39 @@ the last, and changes that break existing settings or workflows bump the first.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-08
+
+The column-run release: a Scheduler tab that plans and follows a run of several columns on one
+pump for days or weeks, with cartridge swaps, a fraction log and an alarm for every stop that
+isn't a swap. Before the first long run, do the bench test in `docs/column-run-bench-test.md`.
+
+### Added
+- **Scheduler tab for column runs**: several columns on one pump for days or weeks, each with its
+  own fraction schedule loaded from CSV.
+  - A calendar of every visit before and during the run, with nights and weekends flagged.
+    Fractions that would put more than the cartridge limit (250 mL by default) through one
+    cartridge get cartridge changes inside them, at visits already planned where possible and
+    otherwise no later than the end of the staffed hours (08:00 to 20:00 by default).
+  - An orange swap bar above the tabs: a warning 15 min before each visit and again when it's
+    due (sound and taskbar flash), **Start swap** (pauses the pump in remote mode) and **Done**.
+    If Done isn't pressed within 5 min, the pump runs again by itself and the log says so.
+  - An alarm for every stop that isn't a swap (head open, fault, no answer, pump stopped), with
+    a sound every 15 s, **Silence** and **Resume pump**. An open head is never resumed.
+  - A fraction log, one row per cartridge per column, with times, minutes paused, estimated
+    volume, the pump's volume counter, bed volumes, who swapped and notes, saved as
+    `fraction_log.csv` with `events.jsonl`, `calendar.csv` and `run.json` in
+    `Data/Column runs/<run>/`.
+  - The run survives closing the app and restarting the computer, and reports how long nobody
+    was watching. In remote mode the pump is started again after a link drop or an app restart
+    (a Setup option).
+  - Swaps can be moved, dropped or added during the run.
+- **`sim` as the pump address** connects to a pretend pump, to try the app without one.
+- `docs/column-run-bench-test.md`: what to test on the pump before a long run.
+
+### Changed
+- While a column run is going, the app refuses to change the mode, direction or flow unit, and
+  won't update or restart. It asks before closing or disconnecting.
+
 ## [1.4.1] - 2026-11-21
 
 ### Changed
