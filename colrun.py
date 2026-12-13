@@ -2,24 +2,35 @@
 
 The pump feeds several columns at once, one channel each, all on one motor. Each column's
 outlet runs through an SPE cartridge. A column's **schedule** splits its run into fractions
-(G01, G02, ...): a swap ends one fraction and starts the next. A cartridge holds at most
-``limit_ml``, so a fraction that would put more than that through one cartridge is collected on
-several (they are eluted together later). The app adds those **cartridge changes** itself: at
-the latest visit already planned before the cartridge is full, or when it is full.
+(P01, P02, ...): a swap ends one fraction and starts the next. A fraction too long for one
+cartridge is collected on several (A, B, ...; they are eluted together later), and the
+**cartridge changes** between them go where the plan put them:
+
+- at the times the plan's swap list gives (``fraction_plan_swaps.csv``, see
+  :func:`apply_swap_list`), when it was loaded;
+- otherwise as the SOP says: split the fraction evenly into the cartridges it needs (the
+  schedule CSV's ``cartridges`` column, or enough that none takes more than ``limit_ml``) and
+  put each change at the swap time nearest the split. "Swap times" are the times of day at
+  which the schedules' swaps fall (08:00, 14:00 and 20:00 in the first run's plan).
+
+Either way no cartridge takes more than ``limit_ml``: a stretch that would gets more changes.
 
 Every swap pauses the motor, so it pauses every column. All the changes due at one time make
 one **visit**, done by a person: Start swap (the pump pauses), change the cartridges, Done (the
-pump runs again).
+pump runs again), then weigh the outflow bottles. A pause for anything else (moving the inlet
+lines to another container, tightening a fitting) is a **hold**: planned, so no alarm, and it ends
+by itself after ``resume_min`` like a swap.
 
 What a run keeps (``Run``, saved as ``run.json`` beside ``events.jsonl`` and
 ``fraction_log.csv`` in its own folder):
 
 - the columns and their fractions, copied in when the run is set up, so editing the CSV later
   changes nothing;
-- one **cartridge row** per cartridge per column: start and end, the pump's volume counter at
-  both ends, the minutes the pump was paused while it was on, who put it on and took it off,
-  and notes;
-- every pause of the pump (``pauses``): swaps, and stops that were not swaps.
+- one **cartridge row** per cartridge per column: its ID (``C2612-3-P05A``: run ID, column,
+  fraction, cartridge letter), start and end, the pump's volume counter at both ends, the
+  outflow bottle's mass at both ends, the minutes the pump was paused while it was on, who put
+  it on and took it off, and notes;
+- every pause of the pump (``pauses``): swaps, holds, and stops that were neither.
 
 Times are seconds since the epoch (``time.time()``). Plan times are hours after the run's start.
 No Qt here, so it can be tested on its own.
@@ -36,8 +47,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 FORMAT = 1
-DEFAULT_LIMIT_ML = 250.0  # one cartridge holds about this much (a setting)
-DEFAULT_FLOW = 0.25  # mL/min per column
+DEFAULT_LIMIT_ML = 1000.0  # one cartridge takes at most this much (a setting; the SOP's 1 L)
+WATER_G_ML = 0.998  # g/mL, to turn an outflow bottle's mass gain into a volume
+DEFAULT_FLOW = 0.40  # mL/min per column (the first run's plan v7)
 DEFAULT_BED_ML = 3.93  # 10 mm x 50 mm bed
 DEFAULT_WARN_MIN = 15.0  # warn this long before a visit is due
 DEFAULT_RESUME_MIN = 5.0  # a swap longer than this resumes the pump by itself
@@ -63,6 +75,9 @@ LOG_COLUMNS = [
     "Paused (min)",
     "Pump ran (min)",
     "Est. volume (mL)",
+    "Bottle start (g)",
+    "Bottle end (g)",
+    "Bottle volume (mL)",
     "Pump counter start",
     "Pump counter end",
     "Pump counter change",
@@ -92,15 +107,26 @@ class Fraction:
     start_h: float
     end_h: float
     csv_ml: float | None = None  # the volume the CSV planned, for the record
+    cartridges: int | None = None  # how many cartridges the CSV planned for it
+    changes: list = field(default_factory=list)  # cartridge changes the swap list put in it (hours)
 
     def to_list(self):
-        return [self.name, self.start_h, self.end_h, self.csv_ml]
+        return [self.name, self.start_h, self.end_h, self.csv_ml, self.cartridges, list(self.changes)]
 
     @classmethod
     def from_list(cls, item):
         name, start, end = item[0], float(item[1]), float(item[2])
         ml = item[3] if len(item) > 3 else None
-        return cls(str(name), start, end, None if ml is None else float(ml))
+        carts = item[4] if len(item) > 4 else None
+        changes = item[5] if len(item) > 5 else None
+        return cls(
+            str(name),
+            start,
+            end,
+            None if ml is None else float(ml),
+            None if carts is None else int(carts),
+            [float(h) for h in changes or []],
+        )
 
 
 def _canon(text):
@@ -110,8 +136,14 @@ def _canon(text):
 _NAME_KEYS = {"fraction", "fractionid", "name", "id", "label", "sample"}
 _START_KEYS = {"start", "starth", "starthour", "starthours", "startelapsedh", "from", "fromh", "t0", "t0h"}
 _END_KEYS = {"end", "endh", "endhour", "endhours", "endelapsedh", "to", "toh", "stop", "stoph", "t1", "t1h"}
+_START_MIN_KEYS = {"startmin", "startminute", "startminutes", "frommin"}
+_END_MIN_KEYS = {"endmin", "endminute", "endminutes", "tomin"}
 _ELAPSED_KEYS = {"elapsed", "elapsedh", "elapsedhours", "hours", "hoursh", "time", "timeh"}
 _VOLUME_KEYS = {"volume", "volumeml", "vol", "volml", "plannedvolume", "plannedvolumeml", "plannedml"}
+_CARTRIDGE_KEYS = {"cartridges", "cartridge", "ncartridges", "cartridgecount", "carts"}
+_SWAP_HOUR_KEYS = {"hour", "hours", "h", "timeh", "elapsedh"}
+_SWAP_MINUTE_KEYS = {"minute", "minutes", "min", "timemin", "elapsedmin"}
+_SWAP_ACTION_KEYS = {"actions", "action", "what", "swaps"}
 
 
 def _number(text):
@@ -128,10 +160,7 @@ def _range(text):
     return _number(parts[0]), _number(parts[1])
 
 
-def parse_schedule(text, name="schedule"):
-    """Fractions from a schedule CSV: a fraction name, its start and end in hours after the run
-    starts (or one "elapsed" column like ``12–24``), and optionally its planned volume in mL.
-    Raises ScheduleError saying what's wrong."""
+def _csv_rows(text, name):
     text = text.lstrip("﻿")
     if not text.strip():
         raise ScheduleError(f"{name} is empty.")
@@ -142,36 +171,53 @@ def parse_schedule(text, name="schedule"):
         dialect = csv.excel
     rows = [row for row in csv.reader(io.StringIO(text), dialect) if any(c.strip() for c in row)]
     if len(rows) < 2:
-        raise ScheduleError(f"{name} needs a header row and at least one fraction.")
-    header = [_canon(h) for h in rows[0]]
+        raise ScheduleError(f"{name} needs a header row and at least one row below it.")
+    return [_canon(h) for h in rows[0]], rows[1:]
 
+
+def _finder(header):
     def find(keys):
         for i, h in enumerate(header):
             if h in keys:
                 return i
         return None
 
+    return find
+
+
+def parse_schedule(text, name="schedule"):
+    """Fractions from a schedule CSV: a fraction name, its start and end in hours after the run
+    starts (start_h and end_h; or start_min and end_min; or one "elapsed" column like
+    ``12–24``), and optionally its planned volume in mL and how many cartridges it takes.
+    Raises ScheduleError saying what's wrong."""
+    header, body = _csv_rows(text, name)
+    find = _finder(header)
     i_name, i_start, i_end = find(_NAME_KEYS), find(_START_KEYS), find(_END_KEYS)
-    i_elapsed, i_vol = find(_ELAPSED_KEYS), find(_VOLUME_KEYS)
+    i_start_min, i_end_min = find(_START_MIN_KEYS), find(_END_MIN_KEYS)
+    i_elapsed, i_vol, i_cart = find(_ELAPSED_KEYS), find(_VOLUME_KEYS), find(_CARTRIDGE_KEYS)
     if i_name is None:
         raise ScheduleError(f"{name}: no fraction column (a column called fraction or name).")
-    if (i_start is None or i_end is None) and i_elapsed is None:
+    hours = i_start is not None and i_end is not None
+    minutes = i_start_min is not None and i_end_min is not None
+    if not hours and not minutes and i_elapsed is None:
         raise ScheduleError(
-            f"{name}: no times. Give start and end columns in hours (start_h, end_h), or one "
-            "elapsed column like 12-24."
+            f"{name}: no times. Give start and end columns in hours (start_h, end_h) or minutes "
+            "(start_min, end_min), or one elapsed column like 12-24."
         )
     fractions = []
-    for line, row in enumerate(rows[1:], start=2):
+    for line, row in enumerate(body, start=2):
         row = row + [""] * (len(header) - len(row))
         label = row[i_name].strip()
         if not label:
             continue
         try:
-            if i_start is not None and i_end is not None and row[i_start].strip():
+            if hours and row[i_start].strip():
                 start, end = _number(row[i_start]), _number(row[i_end])
+            elif minutes and row[i_start_min].strip():
+                start, end = _number(row[i_start_min]) / 60.0, _number(row[i_end_min]) / 60.0
             else:
                 start, end = _range(row[i_elapsed])
-        except (ValueError, IndexError) as e:
+        except (ValueError, IndexError, TypeError) as e:
             raise ScheduleError(f"{name}, line {line} ({label}): can't read the times.") from e
         ml = None
         if i_vol is not None and row[i_vol].strip():
@@ -179,7 +225,13 @@ def parse_schedule(text, name="schedule"):
                 ml = _number(row[i_vol])
             except ValueError:
                 ml = None
-        fractions.append(Fraction(label, start, end, ml))
+        carts = None
+        if i_cart is not None and row[i_cart].strip():
+            try:
+                carts = max(1, int(round(_number(row[i_cart]))))
+            except ValueError:
+                carts = None
+        fractions.append(Fraction(label, start, end, ml, carts))
     check_fractions(fractions, name)
     return fractions
 
@@ -211,6 +263,149 @@ def load_schedule(path):
     with open(path, encoding="utf-8-sig", newline="") as f:
         text = f.read()
     return parse_schedule(text, os.path.splitext(os.path.basename(path))[0])
+
+
+# --- The swap list (fraction_plan_swaps.csv) -----------------------------------------------
+
+
+@dataclass
+class SwapAction:
+    label: str  # who it's for, as the list says: "iPP", "both carbons"
+    old: str  # "P01", or "C02A" for a cartridge change
+    new: str  # "P02", or "C02B"
+    cartridge: bool  # a cartridge change inside a fraction
+
+
+@dataclass
+class SwapItem:
+    hours: float
+    actions: list  # list[SwapAction]
+
+
+def is_swap_list(text):
+    """True if ``text`` looks like a swap list (a time column and an actions column) rather
+    than a schedule."""
+    try:
+        header, _ = _csv_rows(text, "file")
+    except ScheduleError:
+        return False
+    find = _finder(header)
+    timed = find(_SWAP_HOUR_KEYS) is not None or find(_SWAP_MINUTE_KEYS) is not None
+    return timed and find(_SWAP_ACTION_KEYS) is not None and find(_NAME_KEYS) is None
+
+
+def _action(text):
+    text = text.strip()
+    cartridge = bool(re.search(r"\(\s*cartridge change\s*\)\s*$", text, re.IGNORECASE))
+    text = re.sub(r"\(\s*cartridge change\s*\)\s*$", "", text, flags=re.IGNORECASE).strip()
+    parts = re.split(r"\s*(?:->|→)\s*", text, maxsplit=1)
+    if len(parts) != 2 or not parts[1].strip():
+        raise ValueError(text)
+    left = parts[0].rsplit(None, 1)
+    label, old = (left[0], left[1]) if len(left) == 2 else ("", left[0])
+    return SwapAction(label.strip(), old.strip(), parts[1].strip(), cartridge)
+
+
+def parse_swap_list(text, name="swap list"):
+    """Pump pauses from a swap list: a time (``hour``, or ``minute``) and what happens then
+    (``actions``: "iPP P01->P02; both carbons C02A->C02B (cartridge change)")."""
+    header, body = _csv_rows(text, name)
+    find = _finder(header)
+    i_hour, i_min, i_act = find(_SWAP_HOUR_KEYS), find(_SWAP_MINUTE_KEYS), find(_SWAP_ACTION_KEYS)
+    if i_act is None or (i_hour is None and i_min is None):
+        raise ScheduleError(f"{name}: a swap list needs an hour (or minute) column and an actions column.")
+    items = []
+    for line, row in enumerate(body, start=2):
+        row = row + [""] * (len(header) - len(row))
+        if not row[i_act].strip():
+            continue
+        try:
+            hours = _number(row[i_hour]) if i_hour is not None else _number(row[i_min]) / 60.0
+            actions = [_action(a) for a in row[i_act].split(";") if a.strip()]
+        except (ValueError, IndexError) as e:
+            raise ScheduleError(f"{name}, line {line}: can't read it ({row[i_act].strip()[:60]}).") from e
+        items.append(SwapItem(hours, actions))
+    if not items:
+        raise ScheduleError(f"{name} has no swaps.")
+    return items
+
+
+def load_swap_list(path):
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        text = f.read()
+    return parse_swap_list(text, os.path.splitext(os.path.basename(path))[0])
+
+
+def _owners(schedules):
+    owners = {}
+    for sname, fractions in schedules.items():
+        for i, f in enumerate(fractions):
+            owners.setdefault(f.name, []).append((sname, i))
+    return owners
+
+
+def _match(owners, label, fraction):
+    """The (schedule, index) places a swap-list action means: by fraction name, narrowed by the
+    words of its label ("iPP", "carbons") when two schedules have that name."""
+    hits = owners.get(fraction, [])
+    if len(hits) > 1:
+        words = [w.lower() for w in re.findall(r"[A-Za-z0-9]+", label)]
+        words = [w for w in words if w not in ("both", "all", "and")]
+        narrowed = [h for h in hits if any(w in h[0].lower() for w in words)]
+        hits = narrowed or hits
+    return hits
+
+
+def apply_swap_list(items, schedules):
+    """Put the swap list's cartridge changes in the schedules' fractions (``Fraction.changes``),
+    replacing any from an earlier list, and check its swaps against the schedules.
+    ``schedules`` maps a name to its fractions, changed in place. Returns (cartridge changes
+    put in, problems as sentences)."""
+    owners = _owners(schedules)
+    problems = []
+    pins = {}
+    for item in items:
+        when = f"{fmt_hours(item.hours)} h"
+        for act in item.actions:
+            if act.cartridge:
+                fraction = act.old[:-1] if len(act.old) > 1 and act.old[-1].isupper() else act.old
+                hits = _match(owners, act.label, fraction)
+                if not hits:
+                    problems.append(
+                        f"{when}: no schedule has the fraction {fraction} ({act.old} → {act.new})."
+                    )
+                for sname, i in hits:
+                    f = schedules[sname][i]
+                    if f.start_h + EPS < item.hours < f.end_h - EPS:
+                        pins.setdefault((sname, i), set()).add(item.hours)
+                    else:
+                        problems.append(
+                            f"{when}: the cartridge change {act.old} → {act.new} isn't inside {fraction} "
+                            f"({fmt_hours(f.start_h)} to {fmt_hours(f.end_h)} h in {sname})."
+                        )
+                continue
+            hits = _match(owners, act.label, act.old)
+            if not hits:
+                problems.append(f"{when}: no schedule has the fraction {act.old} ({act.old} → {act.new}).")
+            for sname, i in hits:
+                fractions = schedules[sname]
+                f = fractions[i]
+                nxt = fractions[i + 1].name if i + 1 < len(fractions) else None
+                if abs(f.end_h - item.hours) > 1e-3 or nxt != act.new:
+                    then = f"; {nxt or 'nothing'} follows it" if nxt != act.new else ""
+                    problems.append(
+                        f"{when}: the list has {act.old} → {act.new}, but {sname} ends {act.old} at "
+                        f"{fmt_hours(f.end_h)} h{then}."
+                    )
+    for fractions in schedules.values():
+        for f in fractions:
+            f.changes = []
+    count = 0
+    for (sname, i), hours in pins.items():
+        f = schedules[sname][i]
+        f.changes = sorted(hours)
+        count += len(f.changes)
+    return count, problems
 
 
 # --- Columns and the plan ------------------------------------------------------------------
@@ -305,54 +500,180 @@ def _staffed_minute(deadline, low, start, staffed):
     return target if target > low else None
 
 
+def cart_letter(number):
+    """Cartridge 1, 2, 3 of a fraction is A, B, C (as on the labels)."""
+    return chr(ord("A") + number - 1) if 1 <= number <= 26 else str(number)
+
+
+def _swap_offsets(columns):
+    """The times of day at which the schedules' swaps fall, as minutes after the run's start
+    time of day (0 to 1439). Cartridge changes the app places go at these times."""
+    return sorted({_minute(f.end_h) % 1440 for col in columns for f in col.fractions})
+
+
+def _swap_times_near(ideal, low, high, offsets, tolerance):
+    """The minutes strictly between ``low`` and ``high`` that fall at one of ``offsets`` (times
+    of day) within ``tolerance`` of ``ideal``, nearest first (the earlier on a tie)."""
+    found = []
+    for day in range(int(low // 1440), int(high // 1440) + 1):
+        for off in offsets:
+            t = day * 1440 + off
+            if low < t < high and abs(t - ideal) <= tolerance + 1e-9:
+                found.append((abs(t - ideal), t))
+    return [t for _, t in sorted(found)]
+
+
+def _cartridges_needed(col, frac, limit_ml):
+    ml = (frac.end_h - frac.start_h) * 60.0 * col.flow_ml_min
+    return max(1, math.ceil(ml / limit_ml - 1e-9)) if limit_ml > 0 else 1
+
+
+EXTRA_CARTRIDGES_FOR_DAYTIME = 2  # a fraction may take this many more to keep its changes off the night
+
+
+def _split(n, a, b, cap, offsets, start, staffed):
+    """``n`` cartridges from minute ``a`` to ``b``: the changes, each at the swap time nearest
+    an even split of what's left, or at the split itself (moved into the staffed hours if it
+    can be) when no swap time is near. No cartridge takes more than ``cap`` minutes."""
+    points, low = [], a
+
+    def fits(t, k):
+        return low < t < b and t - low <= cap and b - t <= cap * (n - k)
+
+    for k in range(1, n):
+        # The plan's split point first (k/n of the way), then, if a change before this one
+        # moved too far for it, an even split of what's left.
+        left = n - k + 1  # cartridges still to place, this one included
+        fixed, rest = a + (b - a) * k / n, low + (b - low) / left
+        t = next((x for x in _swap_times_near(fixed, low, b, offsets, (b - a) / (2 * n)) if fits(x, k)), None)
+        if t is None:
+            near = _swap_times_near(rest, low, b, offsets, (b - low) / (2 * left))
+            t = next((x for x in near if fits(x, k)), None)
+        ideal = fixed if fits(int(round(fixed)), k) else rest
+        if t is None:
+            t = int(round(ideal))
+            moves = [
+                x
+                for x in _staffed_both(t, start, staffed)
+                if fits(x, k) and x - low >= MIN_STAFFED_CARTRIDGE_MIN
+            ]
+            if moves:
+                t = min(moves, key=lambda x: (abs(x - t), x))
+        if low < t < b:
+            points.append(t)
+            low = t
+    return points
+
+
+def _planned_points(col, frac, limit_ml, cap, offsets, start, staffed):
+    """Minutes (after the run's start) of the cartridge changes planned inside ``frac``: the
+    swap list's, or the SOP's rule (``_split``) with the cartridges it needs (the CSV's count,
+    or enough for the limit). If that puts a change outside the staffed hours, up to
+    EXTRA_CARTRIDGES_FOR_DAYTIME more cartridges are tried, and the first count that keeps
+    every change in them is used."""
+    a, b = _minute(frac.start_h), _minute(frac.end_h)
+    if frac.changes:
+        return sorted({m for m in (_minute(h) for h in frac.changes) if a < m < b})
+    n = max(_cartridges_needed(col, frac, limit_ml), int(frac.cartridges or 1))
+    points = _split(n, a, b, cap, offsets, start, staffed)
+    if not any(_staffed_both(p, start, staffed) for p in points):
+        return points
+    for more in range(1, EXTRA_CARTRIDGES_FOR_DAYTIME + 1):
+        tried = _split(n + more, a, b, cap, offsets, start, staffed)
+        if not any(_staffed_both(p, start, staffed) for p in tried):
+            return tried
+    return points
+
+
+def _fill(c, end, cap, times, start, staffed):
+    """Changes the limit still needs between minute ``c`` (a cartridge goes on) and ``end``:
+    at a change already planned in the second half of the cartridge's life, at an earlier one
+    if the rest then fits, in the staffed hours before the cartridge is full, or when it is."""
+    inner = []
+    while end - c > cap:
+        deadline = c + cap
+        options = [t for t in times if c + cap / 2 < t <= deadline and t < end]
+        if not options:
+            options = [t for t in times if c < t <= c + cap / 2 and end - t <= cap]
+        if options:
+            t = max(options)
+        else:
+            t = _staffed_minute(deadline, c + MIN_STAFFED_CARTRIDGE_MIN, start, staffed) or deadline
+        inner.append(t)
+        times.add(t)
+        c = t
+    return inner
+
+
+def _staffed_both(minute, start, staffed):
+    """For a minute outside the staffed hours: the end of the staffed hours before it and their
+    start after it (minutes after ``start``). Empty if it's inside them or there are none."""
+    if start is None or not staffed:
+        return []
+    first, last = staffed
+    if first <= 0 and last >= 24:
+        return []
+    dt = datetime.fromtimestamp(start + minute * 60)
+    of_day = dt.hour * 60 + dt.minute
+    if first * 60 <= of_day <= last * 60:
+        return []
+    back = of_day - last * 60 if of_day > last * 60 else of_day + (24 - last) * 60
+    ahead = first * 60 - of_day if of_day < first * 60 else 24 * 60 - of_day + first * 60
+    return [minute - back, minute + ahead]
+
+
 def plan_changes(columns, limit_ml, cursors=None, finished=(), start=None, staffed=None):
     """Every change still to come, sorted by time.
 
     ``cursors`` gives each column's position: ``{id: (fraction index, cartridge number,
     cartridge start in hours)}``; a column without one starts at its first fraction. Columns in
-    ``finished`` have nothing left.
+    ``finished`` have nothing left. ``start`` is the epoch of hour 0 (for the staffed hours,
+    ``(from_hour, to_hour)``).
 
-    Where a cartridge change goes, best first: at a change already planned (any column) in the
-    second half of the cartridge's life, so it shares that visit; at an earlier planned change
-    if the rest of the fraction then fits on one cartridge; at the end of the staffed hours
-    ``(from_hour, to_hour)`` before the cartridge is full (``start`` is the epoch of hour 0);
-    or at the minute it is full. Times are worked in whole minutes."""
+    Cartridge changes come from the swap list or the SOP's rule (``_planned_points``); the
+    current fraction keeps those still to come by count, so a change done early or late isn't
+    done twice. Any stretch that would still take more than ``limit_ml`` gets more changes
+    (``_fill``). Times are worked in whole minutes."""
     cursors = cursors or {}
     active = [c for c in columns if c.id not in finished and c.fractions]
-    times = set()
+    offsets = _swap_offsets(columns)
+
+    def cap_of(col):  # minutes one cartridge lasts
+        return max(1, math.floor(limit_ml / col.flow_ml_min + 1e-9)) if col.flow_ml_min > 0 else 10**9
+
+    planned, times = {}, set()
     for col in active:
         index = cursors.get(col.id, (0, 1, 0.0))[0]
-        for f in col.fractions[index:]:
+        for i in range(index, len(col.fractions)):
+            f = col.fractions[i]
+            planned[(col.id, i)] = _planned_points(col, f, limit_ml, cap_of(col), offsets, start, staffed)
             times.add(_minute(f.end_h))
+            times.update(planned[(col.id, i)])
     changes = []
     for col in active:
         index, cart_no, cart_start = cursors.get(col.id, (0, 1, 0.0))
-        cap = max(1, math.floor(limit_ml / col.flow_ml_min + 1e-9)) if col.flow_ml_min > 0 else 10**9
+        cap = cap_of(col)
         for i in range(index, len(col.fractions)):
             frac = col.fractions[i]
             end = _minute(frac.end_h)
             first = i == index
             c = _minute(cart_start) if first else _minute(frac.start_h)
             n = cart_no if first else 1
-            inner = []
-            while end - c > cap:
-                deadline = c + cap
-                options = [t for t in times if c + cap / 2 < t <= deadline and t < end]
-                if not options:
-                    options = [t for t in times if c < t <= c + cap / 2 and end - t <= cap]
-                if options:
-                    t = max(options)
-                else:
-                    t = _staffed_minute(deadline, c + MIN_STAFFED_CARTRIDGE_MIN, start, staffed) or deadline
-                inner.append(t)
-                times.add(t)
-                c = t
-            total = n - 1 + len(inner) + 1
-            for k, t in enumerate(inner):
+            points = planned[(col.id, i)]
+            if first:
+                points = [p for p in points[cart_no - 1 :] if p > c]
+            marks = []
+            for p in [*points, end]:
+                marks.extend(_fill(c, p, cap, times, start, staffed))
+                if p != end:
+                    marks.append(p)
+                c = p
+            total = n - 1 + len(marks) + 1
+            for k, t in enumerate(marks):
                 changes.append(Change(col.id, "cartridge", t / 60, i, n + k, total))
             last = i == len(col.fractions) - 1
             changes.append(
-                Change(col.id, "end" if last else "fraction", frac.end_h, i, n + len(inner), total)
+                Change(col.id, "end" if last else "fraction", frac.end_h, i, n + len(marks), total)
             )
     changes.sort(key=lambda ch: (round(ch.time_h * 60), ch.column))
     return changes
@@ -373,7 +694,8 @@ def plan_visits(columns, limit_ml, cursors=None, finished=(), start=None, staffe
 
 
 def change_text(ch, columns_by_id):
-    """'CR3 (iPP): G05 → G06', 'CR1: cartridge 2 → 3 in C07', 'CR3: G16 ends, column finished'."""
+    """'3 (iPP gel): P05 → P06', '1 (CCF400): C02A → C02B (cartridge change)',
+    '3 (iPP gel): P19 ends: last cartridge off, column finished'."""
     col = columns_by_id[ch.column]
     who = col.label()
     frac = col.fractions[ch.fraction].name
@@ -381,8 +703,9 @@ def change_text(ch, columns_by_id):
         nxt = col.fractions[ch.fraction + 1].name
         return f"{who}: {frac} → {nxt}"
     if ch.kind == "cartridge":
-        return f"{who}: cartridge {ch.cartridge} → {ch.cartridge + 1} of {ch.cartridges} in {frac}"
-    return f"{who}: {frac} ends, last cartridge off, column finished"
+        off, on = cart_letter(ch.cartridge), cart_letter(ch.cartridge + 1)
+        return f"{who}: {frac}{off} → {frac}{on} (cartridge change)"
+    return f"{who}: {frac} ends: last cartridge off, column finished"
 
 
 def visit_text(visit, columns_by_id, sep="; "):
@@ -470,8 +793,10 @@ class Run:
         computer="",
         counter_unit="mL",
         staffed=DEFAULT_STAFFED,
+        run_id="",
     ):
         self.name = name
+        self.run_id = run_id  # the cartridge labels' prefix (C2612)
         self.columns = list(columns)
         self.limit_ml = float(limit_ml)
         self.warn_min = float(warn_min)
@@ -488,6 +813,9 @@ class Run:
         self.rows = []  # cartridge rows; open ones have "end_t" None
         self.pauses = []  # {"start", "end", "reason": "swap" | "stop", "detail"}
         self.swap = None  # the swap in progress, or None
+        self.hold = None  # a pause for something else in progress: {"started", "who", "reason"}
+        self.weigh_bottles = True  # ask for the outflow bottles' masses after each swap
+        self.weigh = None  # bottles still to weigh after a swap: {"t", "columns"}
         self.edits = []
         self.events = []  # (epoch, text), newest last, for the screen; also in events.jsonl
         self.last_seen = None
@@ -575,24 +903,33 @@ class Run:
 
     # -- start and end --
 
-    def begin(self, now, counter, who="", t0=None):
+    def begin(self, now, counter, who="", t0=None, bottles=None):
+        """Start the run. ``t0`` (time zero, when influent reaches the beds) may be a little
+        before or after ``now``. ``bottles`` gives each column's outflow bottle mass (g) at the
+        start, if weighed."""
         problems = self.check()
         if problems:
             raise ValueError(" ".join(problems))
         self.start = t0 if t0 is not None else now
         self.status = "running"
+        bottles = bottles or {}
         for col in self.columns:
             self.cursors[col.id] = {"frac": 0, "cart": 1, "since": self.start}
             self._open_row(col, 0, 1, self.start, counter, who)
+            if bottles.get(col.id) is not None:
+                self.rows[-1]["bottle_start"] = float(bottles[col.id])
         self.last_seen, self.last_counter = now, counter
-        late = (
-            f" (start time set to {fmt_stamp(self.start)})" if t0 is not None and abs(t0 - now) > 60 else ""
-        )
+        late = ""
+        if t0 is not None and t0 - now > 60:
+            late = f" (time zero {fmt_stamp(self.start)}, in {fmt_duration(t0 - now)})"
+        elif t0 is not None and now - t0 > 60:
+            late = f" (start time set to {fmt_stamp(self.start)})"
         self.log(now, f"Run started{late}. Counter {self._num(counter)} {self.counter_unit}.", kind="start")
 
     def end(self, now, counter, who="", why="Run ended."):
         if self.status != "running":
             return
+        self.hold = None
         if self.swap:
             self.swap = None
         for row in self.rows:
@@ -620,6 +957,12 @@ class Run:
                 "removed_by": "",
                 "notes": "",
                 "paused_min": 0.0,
+                # the label's ID, fixed when it goes on (a later edit can rename the fraction)
+                "cart_id": self.cartridge_id(col.id, col.fractions[frac].name, cart),
+                "bottle_start": None,  # the outflow bottle's mass (g) when this cartridge went on
+                "bottle_start_t": None,  # when it was weighed (None: at the cartridge's start)
+                "bottle_end": None,
+                "bottle_end_t": None,
             }
         )
 
@@ -689,8 +1032,10 @@ class Run:
                 self._stopped_since = now
             pause = self.current_pause()
             if pause is None:
-                reason = "swap" if self.swap else "stop"
+                reason = "swap" if self.swap else "hold" if self.hold else "stop"
                 why = "no answer from the pump (remote mode)" if not link_ok else self._why(ok, head_open)
+                if reason == "hold":
+                    why = self.hold["reason"]
                 self._open_pause(now, reason, why)
                 if reason == "stop":
                     self.log(
@@ -712,7 +1057,7 @@ class Run:
             kind = "head"
         elif not ok:
             kind = "fault"
-        elif not running and not self.swap:
+        elif not running and not self.swap and not self.hold:
             kind = "stopped"
         else:
             kind = None
@@ -738,6 +1083,12 @@ class Run:
                 return (
                     f"The swap started at {started} and the pump is still paused. "
                     "Finish the swap and start the pump."
+                )
+            if self.hold and self.hold_overrun(now) and self._stopped_since is not None:
+                started = fmt_when(self.hold["started"])
+                return (
+                    f"The pause for “{self.hold['reason']}” started at {started} and the pump is still "
+                    "paused. Start the pump."
                 )
             return ""
         kind, since = self._problem
@@ -776,6 +1127,8 @@ class Run:
             raise ValueError("No run is going.")
         if self.swap:
             raise ValueError("A swap is already in progress.")
+        if self.hold:
+            raise ValueError(f"The pump is paused for “{self.hold['reason']}”: resume it first.")
         changes = self.due_changes(now)
         if not changes:
             raise ValueError("Nothing is left to swap.")
@@ -853,8 +1206,120 @@ class Run:
         paused = (now - off_t) / 60.0
         how = "resumed by itself" if auto else "Done"
         self.log(now, f"Swap finished ({how}) after {paused:.1f} min.", kind="swap-done", auto=auto)
+        if self.weigh_bottles:
+            self.weigh = {"t": now, "columns": [c.id for c in self.columns if c.id in per_col]}
         if len(self.finished) >= len(self.columns):
             self.end(now, counter, who, "All columns finished: run ended.")
+
+    # -- pauses for something else --
+
+    def begin_hold(self, now, who="", reason=""):
+        """A planned pause that isn't a swap (moving the inlet lines to another container,
+        tightening a fitting): no alarm, and no cartridge changes."""
+        if self.status != "running":
+            raise ValueError("No run is going.")
+        if self.swap:
+            raise ValueError("A swap is in progress: finish it first.")
+        if self.hold:
+            raise ValueError("The pump is already paused.")
+        reason = reason.strip() or "something else"
+        self.hold = {"started": now, "who": who, "reason": reason}
+        pause = self.current_pause()
+        if pause and pause["reason"] == "stop":
+            pause["reason"], pause["detail"] = "hold", reason
+        if self._problem and self._problem[0] == "stopped":
+            self._problem = None
+        self.log(now, f"Paused for {reason}{' by ' + who if who else ''}.", kind="hold-start")
+
+    def hold_overrun(self, now):
+        return bool(self.hold) and now - self.hold["started"] >= self.resume_min * 60
+
+    def end_hold(self, now, auto=False):
+        if not self.hold:
+            return
+        hold, self.hold = self.hold, None
+        took = fmt_duration(now - hold["started"])
+        how = "the pump resumed by itself" if auto else "resumed"
+        self.log(now, f"Pause for {hold['reason']} over after {took} ({how}).", kind="hold-done", auto=auto)
+
+    # -- outflow bottles --
+
+    def record_bottles(self, now, masses):
+        """The outflow bottles weighed after a swap: ``{column id: (mass g, emptied to g or
+        None)}``. The mass closes the cartridge that came off; the new cartridge starts from it
+        (or from the emptied bottle's mass)."""
+        said = []
+        for cid, (mass, emptied) in masses.items():
+            if mass is None:
+                continue
+            closed = next(
+                (r for r in reversed(self.rows) if r["column"] == cid and r["end_t"] is not None), None
+            )
+            if closed is not None:
+                closed["bottle_end"], closed["bottle_end_t"] = float(mass), now
+            row = self.open_row(cid)
+            if row is not None:
+                row["bottle_start"] = float(emptied if emptied is not None else mass)
+                row["bottle_start_t"] = now
+            emptied_text = f" (emptied to {emptied:.2f} g)" if emptied is not None else ""
+            said.append(f"{cid} {mass:.2f} g{emptied_text}")
+        self.weigh = None
+        if said:
+            self.log(now, "Outflow bottles: " + ", ".join(said) + ".", kind="bottles")
+
+    def skip_bottles(self, now):
+        if self.weigh:
+            self.weigh = None
+            self.log(now, "Outflow bottles not weighed after that swap.", kind="bottles-skip")
+
+    def _last_row(self, column_id):
+        return next((r for r in reversed(self.rows) if r["column"] == column_id), None)
+
+    def _run_minutes(self, a, b):
+        return max(0.0, (b - a) / 60.0 - self.paused_minutes(a, b))
+
+    def bottle_ml(self, row, col):
+        """The volume through a cartridge from its outflow bottle's mass gain, corrected for the
+        minutes the pump ran between the cartridge's start or end and the weighings. None
+        until both masses are in."""
+        b0, b1 = row.get("bottle_start"), row.get("bottle_end")
+        if b0 is None or b1 is None or col is None:
+            return None
+        ml = (b1 - b0) / WATER_G_ML
+        t1, t0 = row.get("bottle_end_t"), row.get("bottle_start_t")
+        # After a column's last cartridge its line is stopped or clamped: nothing more drips in.
+        last = col.id in self.finished and row is self._last_row(col.id)
+        if t1 and row["end_t"] and t1 > row["end_t"] and not last:
+            ml -= col.flow_ml_min * self._run_minutes(row["end_t"], t1)
+        if t0 and t0 > row["start_t"]:
+            ml += col.flow_ml_min * self._run_minutes(row["start_t"], t0)
+        return ml
+
+    # -- cartridge IDs --
+
+    def cartridge_id(self, column_id, fraction, number):
+        """'C2612-3-P05A': run ID, column, fraction, cartridge letter (as the SOP labels them)."""
+        prefix = f"{self.run_id}-" if self.run_id else ""
+        return f"{prefix}{column_id}-{fraction}{cart_letter(number)}"
+
+    def put_on(self, changes):
+        """The IDs of the cartridges a swap puts on (one per column still going)."""
+        per_col = {}
+        for ch in changes:
+            ch = ch if isinstance(ch, Change) else Change(**ch)
+            per_col.setdefault(ch.column, []).append(ch)
+        out = []
+        for col in self.columns:
+            chs = per_col.get(col.id)
+            if not chs or col.id in self.finished:
+                continue
+            cur = self.cursors.get(col.id, {"frac": 0, "cart": 1})
+            ends = sum(1 for ch in chs if ch.kind in ("fraction", "end"))
+            if any(ch.kind == "end" for ch in chs) or cur["frac"] + ends >= len(col.fractions):
+                continue
+            frac, cart = (cur["frac"] + ends, 1) if ends else (cur["frac"], cur["cart"] + 1)
+            out.append(self.cartridge_id(col.id, col.fractions[frac].name, cart))
+        return out
 
     # -- edits (the plan from here on) --
 
@@ -896,9 +1361,13 @@ class Run:
                 )
             plans.append((col, idx))
         for col, idx in plans:
-            col.fractions[idx].end_h = new_h
+            f = col.fractions[idx]
+            f.end_h = new_h
+            f.changes = [h for h in f.changes if h < new_h - EPS]
             if idx + 1 < len(col.fractions):
-                col.fractions[idx + 1].start_h = new_h
+                nxt = col.fractions[idx + 1]
+                nxt.start_h = new_h
+                nxt.changes = [h for h in nxt.changes if h > new_h + EPS]
         self._edited(
             now,
             f"Moved the swap at {fmt_hours(old_h)} h to {fmt_hours(new_h)} h for {', '.join(column_ids)}.",
@@ -911,7 +1380,8 @@ class Run:
             raise EditError(f"{col.label()}: there's no later swap there to drop.")
         self._check_future(now, col.fractions[index].end_h)
         a, b = col.fractions[index], col.fractions[index + 1]
-        col.fractions[index : index + 2] = [Fraction(f"{a.name}+{b.name}", a.start_h, b.end_h, None)]
+        merged = Fraction(f"{a.name}+{b.name}", a.start_h, b.end_h, None, None, a.changes + b.changes)
+        col.fractions[index : index + 2] = [merged]
         self._edited(now, f"{col.label()}: dropped the swap between {a.name} and {b.name}.")
 
     def split(self, now, column_id, hours):
@@ -924,8 +1394,8 @@ class Run:
             raise EditError(f"{col.label()}: {fmt_hours(hours)} h isn't inside a fraction still to come.")
         f = col.fractions[idx]
         col.fractions[idx : idx + 1] = [
-            Fraction(f"{f.name}a", f.start_h, hours, None),
-            Fraction(f"{f.name}b", hours, f.end_h, None),
+            Fraction(f"{f.name}a", f.start_h, hours, None, None, [h for h in f.changes if h < hours - EPS]),
+            Fraction(f"{f.name}b", hours, f.end_h, None, None, [h for h in f.changes if h > hours + EPS]),
         ]
         self._edited(
             now,
@@ -1027,8 +1497,10 @@ class Run:
             end = row["end_t"]
             live = end is None
             stop = now if live and now else end
+            if stop:
+                stop = max(stop, row["start_t"])  # time zero can be set a little ahead
             paused = self.paused_minutes(row["start_t"], stop, now) if stop else 0.0
-            minutes = ((stop - row["start_t"]) / 60.0 - paused) if stop else 0.0
+            minutes = max(0.0, (stop - row["start_t"]) / 60.0 - paused) if stop else 0.0
             flow = col.flow_ml_min if col else 0.0
             est = minutes * flow
             totals[row["column"]] = totals.get(row["column"], 0.0) + est
@@ -1037,6 +1509,8 @@ class Run:
             name = row["fraction"]
             if live and col and 0 <= row["frac"] < len(col.fractions):
                 name = col.fractions[row["frac"]].name
+            b0, b1 = row.get("bottle_start"), row.get("bottle_end")
+            bottle = self.bottle_ml(row, col)
             out.append(
                 {
                     "Run": self.name,
@@ -1044,14 +1518,18 @@ class Run:
                     "Material": col.material if col else "",
                     "Channel": col.channel if col else "",
                     "Fraction": name,
-                    "Cartridge": row["cartridge"],
-                    "Cartridge ID": f"{row['column']}-{name}-{row['cartridge']}",
+                    "Cartridge": cart_letter(row["cartridge"]),
+                    "Cartridge ID": row.get("cart_id")
+                    or self.cartridge_id(row["column"], name, row["cartridge"]),
                     "Start": fmt_stamp(row["start_t"]),
                     "End": "" if live else fmt_stamp(end),
                     "Hours": f"{(stop - row['start_t']) / 3600:.3f}" if stop else "",
                     "Paused (min)": f"{paused:.1f}",
                     "Pump ran (min)": f"{minutes:.1f}",
                     "Est. volume (mL)": f"{est:.1f}",
+                    "Bottle start (g)": "" if b0 is None else f"{b0:.2f}",
+                    "Bottle end (g)": "" if b1 is None else f"{b1:.2f}",
+                    "Bottle volume (mL)": "" if bottle is None else f"{bottle:.2f}",
                     "Pump counter start": "" if c0 is None else f"{c0:.3f}",
                     "Pump counter end": "" if live or c1 is None else f"{c1:.3f}",
                     "Pump counter change": "" if live or c0 is None or c1 is None else f"{c1 - c0:.3f}",
@@ -1117,6 +1595,7 @@ class Run:
         return {
             "format": FORMAT,
             "name": self.name,
+            "run_id": self.run_id,
             "computer": self.computer,
             "status": self.status,
             "start": self.start,
@@ -1133,6 +1612,9 @@ class Run:
             "rows": self.rows,
             "pauses": self.pauses,
             "swap": self.swap,
+            "hold": self.hold,
+            "weigh_bottles": self.weigh_bottles,
+            "weigh": self.weigh,
             "edits": self.edits,
             "last_seen": self.last_seen,
             "last_counter": self.last_counter,
@@ -1151,8 +1633,12 @@ class Run:
             computer=data.get("computer", ""),
             counter_unit=data.get("counter_unit", "mL"),
             staffed=data.get("staffed", DEFAULT_STAFFED),
+            run_id=data.get("run_id", ""),
         )
         run.planned_start = data.get("planned_start")
+        run.hold = data.get("hold")
+        run.weigh_bottles = bool(data.get("weigh_bottles", True))
+        run.weigh = data.get("weigh")
         run.status = data.get("status", "setup")
         run.start = data.get("start")
         run.ended = data.get("ended")

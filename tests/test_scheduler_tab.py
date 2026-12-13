@@ -1,5 +1,6 @@
 """The Scheduler tab with a fake pump and a fake clock: set-up, swaps, alarms and restarts."""
 
+import os
 import struct
 import time
 
@@ -137,8 +138,8 @@ def test_a_swap_in_remote_mode(sched):
     status(window, RUNNING, 145.0)
     tab.tick(tab.clock.t + 1)
     run = tab.run
-    assert run.open_row("CR3")["fraction"] == "G02" and run.open_row("CR1")["fraction"] == "C01"
-    g01 = next(r for r in run.rows if r["column"] == "CR3")
+    assert run.open_row("3")["fraction"] == "G02" and run.open_row("1")["fraction"] == "C01"
+    g01 = next(r for r in run.rows if r["column"] == "3")
     assert g01["removed_by"] == "AB" and g01["counter_end"] == 145.0
     assert tab.alarm_text == ""
     assert window.config_data["column_run_last_who"] == "AB"
@@ -155,7 +156,7 @@ def test_done_not_pressed_resumes_by_itself(sched):
     tab.clock.t = T0 + 3 * H + 5 * 60
     tab.tick(tab.clock.t)
     assert tab.run.swap is None and run_bit(window)
-    row = next(r for r in tab.run.rows if r["column"] == "CR3")
+    row = next(r for r in tab.run.rows if r["column"] == "3")
     assert "Done wasn't pressed" in row["notes"]
     assert "alarm" in tab.sounds
 
@@ -216,7 +217,7 @@ def test_in_local_mode_the_app_only_watches(sched):
     assert tab.alarm_text == ""  # a minute to start it at the touchscreen
     status(window, LOCAL_RUNNING, 121.0)
     tab.tick(tab.clock.t + 40)
-    assert tab.run.open_row("CR3")["fraction"] == "G02" and tab.alarm_text == ""
+    assert tab.run.open_row("3")["fraction"] == "G02" and tab.alarm_text == ""
 
 
 def test_changes_that_would_stop_the_pump_are_refused(sched):
@@ -261,7 +262,7 @@ def test_the_run_carries_on_after_a_restart(sched, pump_gui):
         other.tick(time.time())
         assert proto.get_bit(again.output_data, proto.RUN)
         assert any("app was reopened" in text for _, text in other.run.events)
-        assert other.run.open_row("CR3")["fraction"] == "G02"
+        assert other.run.open_row("3")["fraction"] == "G02"
         assert any("app was closed" in text for _, text in other.run.events)
         other.end_run()
     finally:
@@ -349,3 +350,392 @@ def test_no_restart_when_switched_off_or_the_head_is_open(sched):
     status(window, STOPPED, 115.0)
     tab.tick(t + 80)
     assert not run_bit(window)
+
+
+# --- 2.1: the plan's swap list, bottles, holds, alerts, time zero ahead ------------------------
+
+
+def test_loading_the_plan_csvs_together(sched, tmp_path):
+    window, _, tab = sched
+    (tmp_path / "plan_carbons.csv").write_text(
+        "fraction,start_h,end_h,vol_mL,cartridges\nC01,0,6,144,1\nC02,6,54,1152,2\n", encoding="utf-8"
+    )
+    (tmp_path / "plan_gels.csv").write_text("fraction,start_h,end_h\nG01,0,6\nG02,6,40\n", encoding="utf-8")
+    (tmp_path / "plan_swaps.csv").write_text(
+        "hour,day,clock,actions\n6,0.25,x,gels G01->G02; carbons C01->C02\n"
+        "30,1.25,x,carbons C02A->C02B (cartridge change)\n",
+        encoding="utf-8",
+    )
+    loaded, problems = tab.load_plan_files([str(p) for p in sorted(tmp_path.glob("plan_*.csv"))])
+    assert problems == [] and len(loaded) == 3
+    assert tab.schedules["plan_carbons"][1].changes == [30.0]
+    assert tab.schedules["plan_carbons"][1].cartridges == 2
+    for row, name in enumerate(["plan_carbons", "plan_carbons", "plan_gels", "plan_gels"]):
+        combo = tab.columns_table.cellWidget(row, 5)
+        combo.setCurrentIndex(combo.findData(name))
+    assert tab.run.columns[0].fractions[1].changes == [30.0]
+    cartridge = [v for v in tab.run.visits() if colrun.visit_kind(v) == "Cartridges"]
+    assert [v.time_h for v in cartridge] == [30.0]
+    assert "from the swap list plan_swaps: 1" in tab.swap_list_label.text()
+    # A list that doesn't match the schedules says so.
+    (tmp_path / "bad_swaps.csv").write_text("hour,actions\n7,gels G01->G02\n", encoding="utf-8")
+    _, problems = tab.load_plan_files([str(tmp_path / "bad_swaps.csv")])
+    assert any("ends G01 at 6 h" in p for p in problems)
+
+
+def swap_once(tab, window, at):
+    tab.clock.t = at
+    tab.tick(at)
+    tab.start_swap()
+    status(window, STOPPED, 145.0)
+    tab.clock.t = at + 60
+    tab.tick(tab.clock.t)
+    tab.done_swap()
+    status(window, RUNNING, 145.0)
+    tab.clock.t = at + 61
+    tab.tick(tab.clock.t)
+
+
+def test_bottle_masses_after_a_swap(sched):
+    window, _, tab = sched
+    tab.run.run_id = "C2612"
+    start(tab)
+    window.output_data[0] = 1
+    swap_once(tab, window, T0 + 3 * H)
+    run = tab.run
+    assert run.weigh["columns"] == ["3", "4"]
+    assert not tab.bar.isHidden() and not tab.bar.bottles.isHidden()
+    assert "Weigh the outflow bottles" in tab.bar.label.text()
+    assert list(tab.bar.bottle_edits) == ["3", "4"]
+    tab.bar.bottle_edits["3"][0].setText("200.5")
+    assert not tab.save_bottles()  # column 4 still needs a mass
+    tab.bar.bottle_edits["4"][0].setText("201,25")
+    tab.bar.bottle_edits["4"][1].setText("150")
+    assert tab.save_bottles()
+    assert run.weigh is None and tab.bar.isHidden()
+    g01 = next(r for r in run.rows if r["column"] == "4")
+    assert g01["bottle_end"] == 201.25 and run.open_row("4")["bottle_start"] == 150.0
+    row = next(r for r in run.log_rows(tab.clock.t) if r["Column"] == "3" and r["Fraction"] == "G02")
+    assert row["Cartridge ID"] == "C2612-3-G02A" and row["Bottle start (g)"] == "200.50"
+
+
+def test_a_mass_typed_in_the_log(sched):
+    window, _, tab = sched
+    start(tab)
+    tab.show_page(3)
+    col = scheduler_tab.LOG_SHOWN.index("Bottle start (g)")
+    item = next(
+        tab.log_table.item(r, col)
+        for r in range(tab.log_table.rowCount())
+        if tab.log_table.item(r, 0).text() == "1"
+    )
+    item.setText("123.4")
+    assert tab.run.rows[0]["bottle_start"] == 123.4
+
+
+def test_the_next_swap_skips_bottles_not_weighed(sched):
+    window, _, tab = sched
+    start(tab)
+    window.output_data[0] = 1
+    swap_once(tab, window, T0 + 3 * H)
+    swap_once(tab, window, T0 + 6 * H)
+    assert any("not weighed" in e for _, e in tab.run.events)
+
+
+def test_a_pause_for_something_else(sched):
+    window, _, tab = sched
+    start(tab)
+    window.output_data[0] = 1
+    tab.clock.t = T0 + H
+    tab.start_hold("Move the inlet lines to the next jug", "BM")
+    assert not run_bit(window) and tab.run.hold["app_paused"]
+    status(window, STOPPED, 115.0)
+    for dt in (1, 60, 120):
+        tab.tick(T0 + H + dt)
+    assert tab.alarm_text == "" and tab.sounds == []
+    assert "Pump paused" in tab.bar.label.text() and tab.bar.done_btn.text() == "Resume"
+    assert not tab.hold_btn.isEnabled()
+    tab.clock.t = T0 + H + 5 * 60
+    tab.tick(tab.clock.t)  # 5 min: it resumes by itself
+    assert run_bit(window) and tab.run.hold is None and tab.sounds == ["alarm"]
+    assert tab.run.pauses[-1]["reason"] == "hold"
+
+
+def test_resume_ends_a_pause(sched):
+    window, _, tab = sched
+    start(tab)
+    tab.clock.t = T0 + H
+    tab.start_hold("Tighten a fitting")
+    tab.clock.t += 90
+    tab._bar_done()
+    assert run_bit(window) and tab.run.hold is None
+    assert any("over after 1 min" in e for _, e in tab.run.events)
+
+
+class Discord:
+    """Catches what would go to Discord."""
+
+    def __init__(self):
+        self.sent = []
+
+    def __call__(self, url, json=None, timeout=None):  # noqa: A002
+        self.sent.append(json)
+
+        class Ok:
+            status_code = 204
+
+        return Ok()
+
+    def titles(self):
+        return [p["content"] for p in self.sent]
+
+
+WEBHOOK = "https://discord.com/api/webhooks/123456789012345678/" + "a" * 68
+
+
+@pytest.fixture
+def discord(sched):
+    window, _, tab = sched
+    fake = Discord()
+    tab.notifier = scheduler_tab.discord_notify.Notifier(post=fake, sleep=lambda s: None)
+    window.secrets_data["discord_webhook"] = WEBHOOK
+    window.config_data["column_run_discord"] = {"enabled": True, "mention_id": "123456789012345678"}
+    tab._fill_discord()
+    return fake
+
+
+def test_alerts_go_to_discord(sched, discord):
+    window, _, tab = sched
+    start(tab)
+    window.output_data[0] = 1
+    tab.tick(T0 + 3 * H - 14 * 60)  # soon
+    tab.clock.t = T0 + 3 * H + 1
+    tab.tick(tab.clock.t)  # due
+    tab.notifier.wait_idle(5)
+    titles = discord.titles()
+    assert any("Column run started" in t for t in titles)
+    assert any("Swap due at" in t for t in titles) and any("Swap due now" in t for t in titles)
+    due = next(p for p in discord.sent if "Swap due now" in p["content"])
+    assert due["content"].startswith("<@123456789012345678>")  # due pings
+    assert any(f["name"] == "Put on" for f in due["embeds"][0]["fields"])
+    # A stop that isn't a swap: one alert, and one when it clears.
+    tab.clock.t = T0 + 3 * H + 120
+    tab.start_swap()
+    status(window, STOPPED, 145.0)
+    tab.done_swap()
+    status(window, STOPPED, 145.0)
+    for dt in (1, 80, 200):
+        tab.tick(tab.clock.t + dt)
+    status(window, RUNNING, 145.0)
+    tab.tick(tab.clock.t + 300)
+    tab.notifier.wait_idle(5)
+    titles = discord.titles()
+    assert sum("Column run alarm" in t for t in titles) == 1
+    assert any("The alarm cleared" in t for t in titles)
+    secret = WEBHOOK.rsplit("/", 1)[1]
+    assert all(secret not in str(p) for p in discord.sent)
+
+
+def test_no_alerts_when_switched_off(sched, discord):
+    window, _, tab = sched
+    window.config_data["column_run_discord"]["enabled"] = False
+    start(tab)
+    tab.tick(T0 + 3 * H + 1)
+    tab.notifier.wait_idle(5)
+    assert discord.sent == []
+
+
+def test_the_test_alert(sched, discord):
+    _, _, tab = sched
+    assert tab.send_test_alert()
+    tab.notifier.wait_idle(5)
+    from PyQt6.QtWidgets import QApplication
+
+    QApplication.processEvents()
+    assert "Test alert" in discord.sent[-1]["content"]
+    assert "Sent" in tab.alert_status.text()
+    tab.webhook_edit.setText("https://example.com/hook")
+    tab._discord_changed()
+    assert "a Discord webhook URL" in tab.alert_status.text()
+
+
+def test_time_zero_a_little_ahead(sched):
+    _, _, tab = sched
+    tab.clock.t = T0 - 600
+    assert tab.begin_run(t0=T0) == ""
+    tab.refresh(T0 - 600)
+    assert "time zero in 10 min" in tab.status_label.text()
+    dialog = scheduler_tab.StartRunDialog(tab, T0, "", [], tab.run.columns, 0.25)
+    dialog.inlet.setValue(2.5)  # 2.5 mL at 0.25 mL/min: 10 min
+    assert dialog.when.dateTime().toSecsSinceEpoch() == int(T0 + 600)
+    dialog.bottle_boxes["1"].setText("150.5")
+    assert dialog.bottles()["1"] == 150.5 and dialog.bottles()["2"] is None
+
+
+# --- The one-hour dry run in examples/dry-run-1h, done the way its checklist says ------------
+
+DRY_RUN = os.path.join(os.path.dirname(__file__), "..", "examples", "dry-run-1h")
+OK_REMOTE, MOVING, HEAD = 0b10000001, 0b10, 0b10000
+
+
+class Bench:
+    """A pump on the bench in remote mode: it runs when the app sets the run bit, stops when the
+    head is open or the link drops (and stays stopped until the app runs it again), and counts
+    1.6 mL a minute for four channels at 0.40 mL/min (the dry run's flow)."""
+
+    def __init__(self, window, tab):
+        self.window, self.tab = window, tab
+        self.vol, self.head_open, self.link = 100.0, False, True
+        self.t = tab.clock.t
+        self.bottles = dict.fromkeys("1234", 50.0)  # g; each outlet drips into its bottle
+        self.flowing = set("1234")  # a finished column's line is clamped
+
+    def running(self):
+        return self.link and not self.head_open and run_bit(self.window)
+
+    def until(self, minute, t0, step=5):
+        end = t0 + minute * 60
+        while self.t < end:
+            dt = min(step, end - self.t)
+            if self.running() and self.t >= self.tab.run.start:
+                self.vol += dt / 60.0 * 1.6
+                for c in self.flowing:
+                    self.bottles[c] += dt / 60.0 * 0.40 * colrun.WATER_G_ML
+            self.t += dt
+            self.tab.clock.t = self.t
+            self.window.link_ok = self.link
+            bits = OK_REMOTE | (MOVING if self.running() else 0) | (HEAD if self.head_open else 0)
+            self.window.input_data = fake_input(
+                status=bits, cum_vol=self.vol, flow=0.40 if self.running() else 0
+            )
+            self.tab.tick(self.t)
+
+    def drop_link(self):
+        self.link = False
+        proto.set_bit(self.window.output_data, proto.RUN, False)  # the pump's watchdog stopped it
+
+
+def bottles(tab, bench, emptied=None):
+    emptied = emptied or {}
+    for cid, (mass, empty) in tab.bar.bottle_edits.items():
+        mass.setText(f"{bench.bottles[cid]:.3f}")
+        if cid in emptied:
+            bench.bottles[cid] = emptied[cid]
+            empty.setText(f"{emptied[cid]:.3f}")
+    assert tab.save_bottles()
+
+
+def test_the_one_hour_dry_run(sched, discord):
+    window, _, tab = sched
+    files = [os.path.join(DRY_RUN, f) for f in sorted(os.listdir(DRY_RUN)) if f.endswith(".csv")]
+    loaded, problems = tab.load_plan_files(files)
+    assert problems == [] and len(loaded) == 4
+    # Set-up, as the checklist says.
+    tab.name_edit.setText("Dry run")
+    tab.run_id_edit.setText("DRY1")
+    tab.warn_spin.setValue(2)
+    tab.resume_spin.setValue(2)
+    tab.staffed_from.setValue(0)
+    tab.staffed_to.setValue(24)
+    tab._setup_changed()
+    for row, (name, material) in enumerate(
+        [("dry_run_carbons", "CCF400"), ("dry_run_carbons", "coated CCF400"), ("dry_run_iPP_gel", "iPP gel"),
+         ("dry_run_sPS_gel", "sPS gel")]
+    ):  # fmt: skip
+        tab.columns_table.item(row, 1).setText(material)
+        combo = tab.columns_table.cellWidget(row, 5)
+        combo.setCurrentIndex(combo.findData(name))
+    run = tab.run
+    assert [round(v.time_h * 60) for v in run.visits()] == [5, 10, 15, 20, 30, 45, 60]
+    # Start: time zero 2 min ahead (0.8 mL of inlet line at 0.40 mL/min), bottles weighed empty.
+    now = tab.clock.t
+    t0 = now + 120
+    assert tab.begin_run(t0=t0, who="BM", bottles={c: 50.0 for c in "1234"}) == ""
+    window.output_data[0] = 1  # the pump runs on the app's command
+    bench = Bench(window, tab)
+
+    def visit(at, wait_done=1.0, emptied=None, ending=()):
+        bench.until(at, t0)
+        assert "Swap due now" in tab.bar.label.text()
+        tab.start_swap(who="BM")
+        bench.until(at + wait_done, t0)
+        bench.flowing -= set(ending)  # the finished columns' lines are clamped during the swap
+        if wait_done < 2:
+            tab.done_swap()
+        bench.until(at + 2.5, t0)
+        bottles(tab, bench, emptied)
+
+    # 0 to 5 min: the first fraction on every column.
+    bench.until(3.5, t0)
+    assert "Swap due at" in tab.bar.label.text() and "Put on: DRY1-1-C02A" in tab.bar.label.text()
+    visit(5)
+    visit(10, emptied={"3": 40.0})  # column 3's bottle emptied to 40 g after weighing
+    visit(15, wait_done=3)  # nobody presses Done: it resumes by itself at 17 min
+    assert any("resumed by itself" in e for _, e in run.events)
+    visit(20)
+    # 23 min: the head is opened (a stop that isn't a swap), closed, and the pump resumed.
+    bench.until(23, t0)
+    bench.head_open = True
+    bench.until(23.5, t0)
+    assert "head is open" in tab.alarm_text
+    bench.head_open = False
+    bench.until(24, t0)
+    tab.cmd_resume_pump()
+    bench.until(24.5, t0)
+    assert tab.alarm_text == ""
+    # 26 min: a fitting is tightened (a pause for something else).
+    bench.until(26, t0)
+    tab.start_hold("Tighten a fitting", "BM")
+    bench.until(27, t0)
+    assert tab.alarm_text == ""
+    tab.end_hold()
+    visit(30, ending="34")  # the gels end
+    assert set(run.finished) == {"3", "4"}
+    # 40 min: the network cable is pulled for 40 s, then plugged back in.
+    bench.until(40, t0)
+    bench.drop_link()
+    bench.until(40 + 40 / 60, t0)
+    assert "No answer" in tab.alarm_text
+    bench.link = True
+    bench.until(41.5, t0)
+    assert tab.alarm_text == "" and bench.running()
+    assert any("link to the pump came back" in e for _, e in run.events)
+    visit(45)
+    # 50 min: a swap added on the Calendar for the carbons at 55 min.
+    bench.until(50, t0)
+    tab.add_swap(t0 + 55 * 60, ["1", "2"])
+    assert [round(v.time_h * 60) for v in run.visits()] == [55, 60]
+    visit(55)
+    visit(60, ending="12")  # the last cartridges off: the run ends; the last bottles are still asked for
+    assert run.status == "ended" and run.weigh is None
+    rows = run.log_rows()
+    assert len(rows) == 6 + 6 + 5 + 5 + 2  # + C04b on the two carbons
+    ids = [r["Cartridge ID"] for r in rows if r["Column"] == "1"]
+    # The IDs are the labels': C04B went on at 45 min, before C04 was split into C04a and C04b.
+    assert ids == ["DRY1-1-C01A", "DRY1-1-C02A", "DRY1-1-C02B", "DRY1-1-C03A", "DRY1-1-C04A", "DRY1-1-C04B",
+                   "DRY1-1-C04bA"]  # fmt: skip
+    # Every cartridge's volume from its bottle is close to what the pump moved through it.
+    for r in rows:
+        assert r["Bottle volume (mL)"], r
+        assert abs(float(r["Bottle volume (mL)"]) - float(r["Est. volume (mL)"])) < 0.06, r
+    tab.notifier.wait_idle(5)
+    titles = " | ".join(discord.titles())
+    expected = (
+        "Column run started", "Swap due at", "Swap due now", "Done wasn't pressed", "Column run alarm",
+        "The alarm cleared", "finished", "Column run ended",
+    )  # fmt: skip
+    for words in expected:
+        assert words in titles, words
+    with open(os.path.join(run.folder, "fraction_log.csv"), encoding="utf-8") as f:
+        assert f.read().count("DRY1-") == len(rows)
+
+
+def test_not_connected_is_an_alarm_only_after_a_moment(sched):
+    window, _, tab = sched
+    start(tab)
+    window.connected = False
+    tab.tick(T0 + 60)
+    assert tab.alarm_text == ""  # it reconnects by itself a moment after it opens
+    tab.tick(T0 + 60 + colrun.STOP_ALARM_S)
+    assert "isn't connected" in tab.alarm_text
+    window.connected = True

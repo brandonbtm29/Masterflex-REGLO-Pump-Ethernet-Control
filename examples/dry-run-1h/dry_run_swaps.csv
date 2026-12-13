@@ -1,0 +1,7 @@
+minute,actions
+5,iPP P01->P02; sPS S01->S02; both carbons C01->C02
+10,iPP P02->P03; sPS S02A->S02B (cartridge change); both carbons C02A->C02B (cartridge change)
+15,iPP P03->P04; sPS S02->S03
+20,iPP P04->P05; sPS S03->S04; both carbons C02->C03
+30,both carbons C03->C04
+45,both carbons C04A->C04B (cartridge change)

@@ -40,8 +40,8 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-from PyQt6.QtCore import QDateTime, Qt, QTimer
-from PyQt6.QtGui import QColor
+from PyQt6.QtCore import QDateTime, QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QDoubleValidator
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -56,6 +56,7 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -74,6 +75,7 @@ from PyQt6.QtWidgets import (
 )
 
 import colrun
+import discord_notify
 import protocol as proto
 
 log = logging.getLogger("masterflex_pump")
@@ -83,6 +85,14 @@ SAVE_EVERY_S = 60  # the run is saved at least this often (and whenever somethin
 ALARM_REPEAT_S = 15  # an alarm sounds again this often until it's silenced
 OVERDUE_REPEAT_S = 600  # an overdue visit flashes and sounds again this often
 DONE_GRACE_S = 60  # after Done in local mode, this long to start the pump before it's an alarm
+DUE_REMIND_S = 900  # a swap still not started is sent to Discord again this often
+MAX_T0_AHEAD_S = 2 * 3600  # time zero can be set this far ahead (the inlet line's delay)
+HOLD_REASONS = [
+    "Tighten a fitting",
+    "Clear an air bubble",
+    "Move the inlet lines to the next container",
+    "Change pump tubing",
+]
 MAX_EVENTS_SHOWN = 300
 PAGES = ("Run", "Setup", "Calendar", "Log")
 
@@ -113,6 +123,7 @@ NOW_COLUMNS = [
 CAL_COLUMNS = ["When", "Day", "Kind", "Flags", "What"]
 LOG_SHOWN = [
     "Column",
+    "Cartridge ID",
     "Fraction",
     "Cartridge",
     "Start",
@@ -120,6 +131,9 @@ LOG_SHOWN = [
     "Hours",
     "Paused (min)",
     "Est. volume (mL)",
+    "Bottle start (g)",
+    "Bottle end (g)",
+    "Bottle volume (mL)",
     "Pump counter change",
     "Bed volumes at end",
     "Placed by",
@@ -129,8 +143,22 @@ LOG_SHOWN = [
 ]
 
 
+LOG_EDITABLE = ("Notes", "Bottle start (g)", "Bottle end (g)")
+
+
+def _small(value):
+    """0.4, 3.7, 12, 1000: a decimal only where it says something (a short or early run)."""
+    return f"{value:.1f}" if value < 10 else f"{value:.0f}"
+
+
 def default_columns():
-    return [colrun.Column(f"CR{i}", "", i) for i in range(1, 5)]
+    """Four columns, numbered like the SOP (1 and 2 the carbons, 3 and 4 the gels)."""
+    return [colrun.Column(str(i), "", i) for i in range(1, 5)]
+
+
+def default_run_id(now=None):
+    """'C2612': C for column, then the year and month (the SOP's run ID)."""
+    return f"C{datetime.fromtimestamp(now or time.time()):%y%m}"
 
 
 def play(kind="warn"):
@@ -172,14 +200,17 @@ def _qdt(epoch):
 
 
 class SwapBar(QFrame):
-    """The orange bar: what's due, who's swapping, Start swap / Done / Cancel."""
+    """The orange bar: what's due, who's swapping, Start swap / Done / Cancel; a pause for
+    something else (Resume); and, after a swap, the outflow bottles' masses."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("swapBar")
         self.setStyleSheet(BAR_STYLE)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 6, 10, 6)
+        outer.setSpacing(4)
+        layout = QHBoxLayout()
         self.label = QLabel()
         self.label.setWordWrap(True)
         self.label.setTextFormat(Qt.TextFormat.RichText)
@@ -199,15 +230,90 @@ class SwapBar(QFrame):
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setToolTip("Nothing was changed: run the pump again and keep the same cartridges")
         layout.addWidget(self.cancel_btn)
+        outer.addLayout(layout)
+        # The outflow bottles, after a swap: one column of boxes per column swapped.
+        self.bottles = QWidget()
+        self.bottle_grid = QGridLayout(self.bottles)
+        self.bottle_grid.setContentsMargins(0, 0, 0, 0)
+        self.bottle_grid.setHorizontalSpacing(6)
+        self.bottle_grid.setVerticalSpacing(2)
+        self.save_bottles_btn = QPushButton("Save masses")
+        self.save_bottles_btn.setStyleSheet(BIG_BUTTON)
+        self.skip_bottles_btn = QPushButton("Skip")
+        self.skip_bottles_btn.setToolTip("Not weighed this time (masses can be typed later on the Log page)")
+        self.bottle_edits = {}  # column id -> (mass box, emptied-to box)
+        self._bottle_columns = None
+        outer.addWidget(self.bottles)
+        self.bottles.hide()
         self.hide()
+
+    def set_bottle_columns(self, columns):
+        """Boxes for these columns (``[(id, label)]``), made again only when they change."""
+        key = tuple(columns)
+        if key == self._bottle_columns:
+            return
+        self._bottle_columns = key
+        grid = self.bottle_grid
+        while grid.count():
+            item = grid.takeAt(0)
+            if item.widget() is not None and item.widget() not in (
+                self.save_bottles_btn,
+                self.skip_bottles_btn,
+            ):
+                item.widget().deleteLater()
+        self.bottle_edits = {}
+        grid.addWidget(QLabel("Column"), 0, 0)
+        grid.addWidget(QLabel("Bottle (g)"), 1, 0)
+        grid.addWidget(QLabel("Emptied to (g)"), 2, 0)
+        validator = QDoubleValidator(0.0, 100000.0, 3)
+        for n, (cid, label) in enumerate(columns, start=1):
+            grid.addWidget(QLabel(f"<b>{html.escape(label)}</b>"), 0, n)
+            mass, emptied = QLineEdit(), QLineEdit()
+            for box in (mass, emptied):
+                box.setValidator(validator)
+                box.setMaximumWidth(110)
+            mass.setPlaceholderText("g")
+            emptied.setPlaceholderText("if emptied")
+            emptied.setToolTip("Only if you emptied the bottle after weighing it: its mass now")
+            grid.addWidget(mass, 1, n)
+            grid.addWidget(emptied, 2, n)
+            self.bottle_edits[cid] = (mass, emptied)
+        n = len(columns) + 1
+        grid.addWidget(self.save_bottles_btn, 1, n)
+        grid.addWidget(self.skip_bottles_btn, 2, n)
+        grid.setColumnStretch(n + 1, 1)
+
+    def bottle_values(self):
+        """``({column id: (mass, emptied to or None)}, problem)``: every column needs a mass."""
+        values, missing = {}, []
+        for cid, (mass, emptied) in self.bottle_edits.items():
+            try:
+                m = float(mass.text().replace(",", ".")) if mass.text().strip() else None
+                e = float(emptied.text().replace(",", ".")) if emptied.text().strip() else None
+            except ValueError:
+                return {}, f"Column {cid}: that isn't a number."
+            if m is None:
+                missing.append(cid)
+            values[cid] = (m, e)
+        if missing:
+            return {}, "Type a mass for every bottle (or press Skip): " + ", ".join(missing) + "."
+        return values, ""
+
+    def clear_bottles(self):
+        for mass, emptied in self.bottle_edits.values():
+            mass.clear()
+            emptied.clear()
 
 
 class StartRunDialog(QDialog):
-    """When time zero was (now, or a little earlier) and who started it."""
+    """Time zero (when influent reaches the beds: a little earlier, now, or up to two hours
+    ahead), who started it, and the outflow bottles' masses at the start."""
 
-    def __init__(self, parent, now, summary, who_items):
+    def __init__(self, parent, now, summary, who_items, columns=(), flow=colrun.DEFAULT_FLOW):
         super().__init__(parent)
         self.setWindowTitle("Start the column run")
+        self._now = now
+        self._flow = flow if flow > 0 else colrun.DEFAULT_FLOW
         layout = QVBoxLayout(self)
         text = QLabel(summary)
         text.setWordWrap(True)
@@ -215,16 +321,35 @@ class StartRunDialog(QDialog):
         form = QFormLayout()
         self.when = QDateTimeEdit(_qdt(now))
         self.when.setDisplayFormat("ddd d MMM yyyy HH:mm")
-        self.when.setMaximumDateTime(_qdt(now))
+        self.when.setMaximumDateTime(_qdt(now + MAX_T0_AHEAD_S))
         self.when.setMinimumDateTime(_qdt(now - 24 * 3600))
         self.when.setToolTip(
-            "Time zero: when influent reached the columns. Set it back if you started earlier."
+            "Time zero: when influent reaches the beds. Set it back if you started earlier, or ahead by "
+            "the inlet line's delay."
         )
         form.addRow("Time zero:", self.when)
+        self.inlet = QDoubleSpinBox()
+        self.inlet.setRange(0, 200)
+        self.inlet.setDecimals(2)
+        self.inlet.setSuffix(" mL")
+        self.inlet.setToolTip(
+            "The inlet line's volume from the stock to the bed. Time zero becomes now plus this volume "
+            f"divided by the flow ({self._flow:g} mL/min), as the SOP sets it."
+        )
+        self.inlet.valueChanged.connect(self._inlet_changed)
+        form.addRow("Inlet line volume:", self.inlet)
         self.who = QComboBox()
         self.who.setEditable(True)
         self.who.addItems(who_items)
         form.addRow("Started by:", self.who)
+        self.bottle_boxes = {}
+        validator = QDoubleValidator(0.0, 100000.0, 3)
+        for col in columns:
+            box = QLineEdit()
+            box.setValidator(validator)
+            box.setPlaceholderText("g, if weighed (the empty bottle)")
+            self.bottle_boxes[col.id] = box
+            form.addRow(f"Outflow bottle, {col.label()}:", box)
         layout.addLayout(form)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -233,6 +358,54 @@ class StartRunDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _inlet_changed(self, volume):
+        self.when.setDateTime(_qdt(self._now + volume / self._flow * 60))
+
+    def bottles(self):
+        out = {}
+        for cid, box in self.bottle_boxes.items():
+            try:
+                out[cid] = float(box.text().replace(",", ".")) if box.text().strip() else None
+            except ValueError:
+                out[cid] = None
+        return out
+
+
+class HoldDialog(QDialog):
+    """A pause that isn't a swap: why, and who."""
+
+    def __init__(self, parent, who_items, resume_min):
+        super().__init__(parent)
+        self.setWindowTitle("Pause the pump")
+        layout = QVBoxLayout(self)
+        text = QLabel(
+            "The pump pauses (every column) without changing cartridges, and with no alarm. Press "
+            f"Resume when you're done; it resumes by itself after {resume_min:g} min."
+        )
+        text.setWordWrap(True)
+        layout.addWidget(text)
+        form = QFormLayout()
+        self.reason = QComboBox()
+        self.reason.setEditable(True)
+        self.reason.addItems(HOLD_REASONS)
+        form.addRow("Why:", self.reason)
+        self.who = QComboBox()
+        self.who.setEditable(True)
+        self.who.addItems(who_items)
+        form.addRow("Who:", self.who)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Pause")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+class _Signals(QObject):
+    test_result = pyqtSignal(bool, str)  # from the Discord thread to the window
 
 
 class WhenDialog(QDialog):
@@ -292,10 +465,20 @@ class SchedulerTab(QWidget):
         self._last_remote = False
         self._done_grace_until = 0.0
         self._refreshing = False
+        self._alarm_alerted = ""  # the alarm last sent to Discord
+        self._unconnected_since = None
+        self._log_fitted = None
+        self._due_alerted = 0.0
+        self._bottles_for = None  # the swap whose bottles the bar's boxes are for
+        self.notifier = discord_notify.Notifier()
+        self._signals = _Signals()
+        self._signals.test_result.connect(self._test_result)
         self.bar = SwapBar()
         self.bar.start_btn.clicked.connect(lambda: self.start_swap())
-        self.bar.done_btn.clicked.connect(lambda: self.done_swap())
+        self.bar.done_btn.clicked.connect(lambda: self._bar_done())
         self.bar.cancel_btn.clicked.connect(lambda: self.cancel_swap())
+        self.bar.save_bottles_btn.clicked.connect(lambda: self.save_bottles())
+        self.bar.skip_bottles_btn.clicked.connect(lambda: self.skip_bottles())
         self.schedules = {}
         self._build()
         self.run = self._load()
@@ -359,6 +542,13 @@ class SchedulerTab(QWidget):
         self.resume_btn.setToolTip("Run the pump again after a stop that wasn't a swap (remote mode)")
         self.resume_btn.clicked.connect(lambda: self.cmd_resume_pump())
         buttons.addWidget(self.resume_btn)
+        self.hold_btn = QPushButton("Pause for…")
+        self.hold_btn.setToolTip(
+            "Pause the pump for something that isn't a swap (tightening a fitting, clearing an air bubble, "
+            "moving the inlet lines to another container): logged, no alarm"
+        )
+        self.hold_btn.clicked.connect(lambda: self.cmd_hold())
+        buttons.addWidget(self.hold_btn)
         buttons.addStretch()
         self.open_folder_btn = QPushButton("Open run folder")
         self.open_folder_btn.clicked.connect(lambda: self.open_folder())
@@ -404,7 +594,14 @@ class SchedulerTab(QWidget):
         self.name_edit = QLineEdit()
         self.name_edit.editingFinished.connect(lambda: self._setup_changed())
         form.addWidget(QLabel("Run name:"), 0, 0)
-        form.addWidget(self.name_edit, 0, 1, 1, 3)
+        form.addWidget(self.name_edit, 0, 1)
+        self.run_id_edit = QLineEdit()
+        self.run_id_edit.setToolTip(
+            "Starts every cartridge ID: C2612-3-P05A is run C2612, column 3, fraction P05, cartridge A"
+        )
+        self.run_id_edit.editingFinished.connect(lambda: self._setup_changed())
+        form.addWidget(QLabel("Run ID:"), 0, 2)
+        form.addWidget(self.run_id_edit, 0, 3)
         self.planned_edit = QDateTimeEdit()
         self.planned_edit.setDisplayFormat("ddd d MMM yyyy HH:mm")
         self.planned_edit.setToolTip(
@@ -418,7 +615,8 @@ class SchedulerTab(QWidget):
         self.limit_spin.setDecimals(0)
         self.limit_spin.setSuffix(" mL")
         self.limit_spin.setToolTip(
-            "Most a cartridge takes. Longer fractions get cartridge changes inside them."
+            "Most a cartridge takes. A fraction needing more is split evenly over more cartridges, "
+            "each change at the swap time nearest the split (unless the swap list gives the times)."
         )
         self.limit_spin.valueChanged.connect(lambda *_: self._setup_changed())
         form.addWidget(QLabel("Cartridge limit:"), 1, 2)
@@ -437,8 +635,9 @@ class SchedulerTab(QWidget):
         staffed_box = QWidget()
         staffed_box.setLayout(staffed)
         staffed_box.setToolTip(
-            "Cartridge changes the app adds go no later than the end of these hours, so nobody has to come "
-            "at night. 0 to 24 turns this off. Swaps from the schedule CSV are never moved."
+            "Cartridge changes the app places avoid the hours outside these when they can (a fraction may "
+            "take up to two more cartridges to stay in them). 0 to 24 turns this off. Swaps from the "
+            "schedule CSVs and the swap list are never moved."
         )
         form.addWidget(QLabel("Staffed hours:"), 2, 0)
         form.addWidget(staffed_box, 2, 1)
@@ -472,6 +671,11 @@ class SchedulerTab(QWidget):
         )
         self.restart_box.toggled.connect(lambda *_: self._setup_changed())
         form.addWidget(self.restart_box, 4, 0, 1, 4)
+        self.bottles_box = QCheckBox(
+            "After each swap, ask for the outflow bottles' masses (the SOP's fraction volume)"
+        )
+        self.bottles_box.toggled.connect(lambda *_: self._setup_changed())
+        form.addWidget(self.bottles_box, 5, 0, 1, 4)
         form.setColumnStretch(1, 1)
         form.setColumnStretch(3, 1)
         layout.addLayout(form)
@@ -481,14 +685,19 @@ class SchedulerTab(QWidget):
         self.schedules_label = QLabel()
         self.schedules_label.setWordWrap(True)
         sched_row.addWidget(self.schedules_label, 1)
-        self.load_csv_btn = QPushButton("Load schedule CSV…")
+        self.load_csv_btn = QPushButton("Load plan CSVs…")
         self.load_csv_btn.setToolTip(
-            "A CSV with a fraction column and its start and end in hours after the start "
-            "(start_h, end_h), or one elapsed column like 12-24. A volume column is kept for the record."
+            "Pick the schedule CSVs (a fraction column and its start and end: start_h and end_h, "
+            "start_min and end_min, or one elapsed column like 12-24; optionally vol_mL and cartridges) "
+            "and the swap list (fraction_plan_swaps.csv: hour and actions) together. Loading them again "
+            "replaces them."
         )
-        self.load_csv_btn.clicked.connect(lambda: self.cmd_load_schedule())
+        self.load_csv_btn.clicked.connect(lambda: self.cmd_load_plan())
         sched_row.addWidget(self.load_csv_btn)
         layout.addLayout(sched_row)
+        self.swap_list_label = QLabel()
+        self.swap_list_label.setWordWrap(True)
+        layout.addWidget(self.swap_list_label)
 
         layout.addWidget(QLabel("<b>Columns</b> (one pump channel each; they all pause together)"))
         self.columns_table = _table(SETUP_COLUMNS)
@@ -508,8 +717,56 @@ class SchedulerTab(QWidget):
         self.check_label = QLabel()
         self.check_label.setWordWrap(True)
         layout.addWidget(self.check_label)
+        layout.addWidget(self._build_alerts_box())
         layout.addStretch()
         return scroll
+
+    def _build_alerts_box(self):
+        box = QGroupBox("Phone alerts (Discord)")
+        form = QGridLayout(box)
+        self.discord_on = QCheckBox("Send alerts to Discord")
+        self.discord_on.setToolTip(
+            "Swap due (and a reminder every 15 min while it isn't done), the pump stopped and it isn't a "
+            "swap, Done wasn't pressed, the run started or ended. Only the person or role below is pinged."
+        )
+        self.discord_on.toggled.connect(lambda *_: self._discord_changed())
+        form.addWidget(self.discord_on, 0, 0, 1, 4)
+        self.webhook_edit = QLineEdit()
+        self.webhook_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.webhook_edit.setPlaceholderText("https://discord.com/api/webhooks/…")
+        self.webhook_edit.setToolTip(
+            "In Discord: Server Settings → Integrations → Webhooks → New Webhook → Copy Webhook URL. "
+            "Kept in secrets.json on this computer, never in the repo or the logs."
+        )
+        self.webhook_edit.editingFinished.connect(lambda: self._discord_changed())
+        form.addWidget(QLabel("Webhook URL:"), 1, 0)
+        form.addWidget(self.webhook_edit, 1, 1, 1, 2)
+        self.webhook_show = QCheckBox("Show")
+        self.webhook_show.toggled.connect(
+            lambda on: self.webhook_edit.setEchoMode(
+                QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password
+            )
+        )
+        form.addWidget(self.webhook_show, 1, 3)
+        self.mention_edit = QLineEdit()
+        self.mention_edit.setPlaceholderText("Discord user or role ID (optional)")
+        self.mention_edit.setToolTip("Who is pinged: right-click your name in Discord → Copy User ID")
+        self.mention_edit.editingFinished.connect(lambda: self._discord_changed())
+        form.addWidget(QLabel("Ping:"), 2, 0)
+        form.addWidget(self.mention_edit, 2, 1)
+        self.mention_kind = QComboBox()
+        self.mention_kind.addItem("a person", "user")
+        self.mention_kind.addItem("a role", "role")
+        self.mention_kind.currentIndexChanged.connect(lambda *_: self._discord_changed())
+        form.addWidget(self.mention_kind, 2, 2)
+        self.test_alert_btn = QPushButton("Send test alert")
+        self.test_alert_btn.clicked.connect(lambda: self.send_test_alert())
+        form.addWidget(self.test_alert_btn, 3, 0)
+        self.alert_status = QLabel()
+        self.alert_status.setWordWrap(True)
+        form.addWidget(self.alert_status, 3, 1, 1, 3)
+        form.setColumnStretch(1, 1)
+        return box
 
     def _build_calendar_page(self):
         page = QWidget()
@@ -547,15 +804,16 @@ class SchedulerTab(QWidget):
         layout.setContentsMargins(0, 4, 0, 0)
         layout.addWidget(
             QLabel(
-                "One row per cartridge per column. Double-click Notes to type a note. The whole log is in "
-                "fraction_log.csv in the run folder, with the pump counter at both ends of each cartridge."
+                "One row per cartridge per column. Double-click Notes or a bottle mass to type it. The whole "
+                "log is in fraction_log.csv in the run folder, with the pump counter at both ends of each "
+                "cartridge."
             )
         )
         self.log_table = _table(LOG_SHOWN)
         self.log_table.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed
         )
-        self.log_table.itemChanged.connect(self._note_edited)
+        self.log_table.itemChanged.connect(self._log_edited)
         layout.addWidget(self.log_table, 1)
         buttons = QHBoxLayout()
         buttons.addStretch()
@@ -613,7 +871,12 @@ class SchedulerTab(QWidget):
                 return colrun.Run.from_dict(draft)
             except (ValueError, KeyError, TypeError) as e:
                 self.host.log_error(f"Couldn't read the column run set-up ({e}). Started a new one.")
-        run = colrun.Run(f"Column run {datetime.now():%Y-%m-%d}", default_columns(), computer=self.computer)
+        run = colrun.Run(
+            f"Column run {datetime.now():%Y-%m-%d}",
+            default_columns(),
+            computer=self.computer,
+            run_id=default_run_id(self.clock()),
+        )
         run.planned_start = _next_monday_8(self.clock())
         return run
 
@@ -687,8 +950,9 @@ class SchedulerTab(QWidget):
 
     # --- the run: start, swaps, end ----------------------------------------------------------
 
-    def begin_run(self, t0=None, who=""):
-        """Start the run now (time zero ``t0``, by default now). Returns "" or why not."""
+    def begin_run(self, t0=None, who="", bottles=None):
+        """Start the run now (time zero ``t0``, by default now; ``bottles``: the outflow bottles'
+        masses). Returns "" or why not."""
         run = self.run
         if run.status != "setup":
             return "A run is already going."
@@ -701,7 +965,7 @@ class SchedulerTab(QWidget):
         st = self.status()
         run.computer = self.computer
         run.counter_unit = proto.volume_unit(self.host.unit_menu.currentText())
-        run.begin(now, st.cum_volume if st else None, who=who, t0=t0)
+        run.begin(now, st.cum_volume if st else None, who=who, t0=t0, bottles=bottles)
         folder = self._new_folder(run.name)
         run.folder = folder
         self._config()["column_run_active"] = os.path.relpath(folder, self.runs_dir)
@@ -709,6 +973,9 @@ class SchedulerTab(QWidget):
         self.host.save_all_settings()
         self._save()
         self.host.log_msg(f"Column run “{run.name}” started. Its record is in {folder}.")
+        visit = run.next_visit()
+        first = f" First visit {colrun.fmt_when(run.at(visit.time_h))}." if visit else ""
+        self._alert("run", f"Column run started: {run.name}", f"{len(run.columns)} columns.{first}")
         self.refresh()
         return ""
 
@@ -742,11 +1009,16 @@ class SchedulerTab(QWidget):
             "the first "
             "cartridge of every column."
         )
-        dialog = StartRunDialog(self, now, "\n\n".join(lines), self._who_items())
+        flow = max((c.flow_ml_min for c in run.columns), default=colrun.DEFAULT_FLOW)
+        dialog = StartRunDialog(
+            self, now, "\n\n".join(lines), self._who_items(), run.columns if run.weigh_bottles else (), flow
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         t0 = float(dialog.when.dateTime().toSecsSinceEpoch())
-        problem = self.begin_run(t0 if abs(t0 - now) > 60 else None, dialog.who.currentText().strip())
+        problem = self.begin_run(
+            t0 if abs(t0 - now) > 60 else None, dialog.who.currentText().strip(), dialog.bottles()
+        )
         if problem:
             self._warn("Start run", problem)
 
@@ -761,6 +1033,7 @@ class SchedulerTab(QWidget):
         self._config().pop("column_run_active", None)
         self.host.save_all_settings()
         self.host.log_msg(f"Column run “{run.name}” ended.")
+        self._alert("run", f"Column run ended: {run.name}")
         self._set_alarm("")
         self.refresh()
 
@@ -787,7 +1060,9 @@ class SchedulerTab(QWidget):
             resume_min=old.resume_min,
             staffed=old.staffed,
             computer=self.computer,
+            run_id=default_run_id(self.clock()),
         )
+        run.weigh_bottles = old.weigh_bottles
         run.planned_start = _next_monday_8(self.clock())
         self.run = run
         self._save()
@@ -796,11 +1071,13 @@ class SchedulerTab(QWidget):
 
     def start_swap(self, who=None):
         run = self.run
-        if not self.active() or run.swap:
+        if not self.active() or run.swap or run.hold:
             return
         now = self.clock()
         who = (self.bar.who.currentText() if who is None else who).strip()
         st = self.status()
+        if run.weigh:
+            run.skip_bottles(now)  # the next swap started before the last one's bottles were in
         try:
             run.begin_swap(now, self._counter(st), who)
         except ValueError as e:
@@ -816,6 +1093,7 @@ class SchedulerTab(QWidget):
         else:
             self.host.log_msg("Swap started. The pump is in local mode: pause it at its touchscreen.")
         self._save()
+        self._update_bar(self.clock())
         self.refresh()
 
     def done_swap(self, auto=False):
@@ -825,7 +1103,15 @@ class SchedulerTab(QWidget):
         now = self.clock()
         st = self.status()
         app_paused = run.swap.get("app_paused")
+        changes = [colrun.Change(**c) for c in run.swap["changes"]]
+        text = colrun.visit_text(colrun.Visit(changes[0].time_h, changes), run.by_id(), sep="\n")
+        finished = set(run.finished)
         run.finish_swap(now, self._counter(st), auto=auto)
+        for col in run.columns:
+            if col.id in run.finished and col.id not in finished:
+                self._alert("run", f"Column {col.label()} finished")
+        if run.status == "ended":
+            self._alert("run", f"Column run ended: {run.name}", "All columns finished.")
         if app_paused:
             if st is not None and st.head_open:
                 self.host.log_error("Swap done, but the pump head is open: close it, then press Resume pump.")
@@ -841,8 +1127,16 @@ class SchedulerTab(QWidget):
             self.host.log_msg("Swap done. Start the pump at its touchscreen if it isn't running.")
         if auto:
             play("alarm")
+            self._alert("resumed", "Done wasn't pressed: the pump resumed by itself", text)
         self._save()
+        self._update_bar(self.clock())
         self.refresh()
+
+    def _bar_done(self):
+        if self.run.hold:
+            self.end_hold()
+        else:
+            self.done_swap()
 
     def cancel_swap(self):
         run = self.run
@@ -854,6 +1148,7 @@ class SchedulerTab(QWidget):
             self._set_run_bit(True)
         self.host.log_msg("Swap cancelled: nothing was changed.")
         self._save()
+        self._update_bar(self.clock())
         self.refresh()
 
     def cmd_swap_now(self):
@@ -882,6 +1177,97 @@ class SchedulerTab(QWidget):
             return
         self._set_run_bit(True)
         self.host.log_msg("Column run: pump resumed.")
+
+    def cmd_hold(self):
+        if not self.active() or self.run.swap or self.run.hold:
+            return
+        dialog = HoldDialog(self, self._who_items(), self.run.resume_min)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.start_hold(dialog.reason.currentText(), dialog.who.currentText())
+
+    def start_hold(self, reason, who=""):
+        """Pause the pump for something that isn't a swap (the app pauses it in remote mode)."""
+        run = self.run
+        if not self.active() or run.swap or run.hold:
+            return
+        now = self.clock()
+        st = self.status()
+        try:
+            run.begin_hold(now, who.strip(), reason)
+        except ValueError as e:
+            self._warn("Pause", str(e))
+            return
+        app_pauses = bool(st and st.remote)
+        run.hold["app_paused"] = app_pauses
+        if app_pauses:
+            self._set_run_bit(False)
+            self.host.log_msg(f"Paused for {run.hold['reason']}: the app paused the pump.")
+        else:
+            self.host.log_msg(
+                f"Paused for {run.hold['reason']}. The pump is in local mode: pause it at its touchscreen."
+            )
+        self._save()
+        self._update_bar(self.clock())
+        self.refresh()
+
+    def end_hold(self, auto=False):
+        run = self.run
+        if not self.active() or not run.hold:
+            return
+        now = self.clock()
+        st = self.status()
+        app_paused = run.hold.get("app_paused")
+        reason = run.hold["reason"]
+        run.end_hold(now, auto=auto)
+        if app_paused:
+            if st is not None and st.head_open:
+                self.host.log_error(
+                    "The pause is over, but the pump head is open: close it, then press Resume pump."
+                )
+            else:
+                self._set_run_bit(True)
+                self.host.log_msg(
+                    f"The pause for {reason} ran long: the pump resumed by itself."
+                    if auto
+                    else "Pump running again."
+                )
+        else:
+            self._done_grace_until = now + DONE_GRACE_S
+            self.host.log_msg("Start the pump at its touchscreen if it isn't running.")
+        if auto:
+            play("alarm")
+            self._alert("resumed", f"The pause for {reason} ran long: the pump resumed by itself")
+        self._save()
+        self._update_bar(self.clock())
+        self.refresh()
+
+    # --- outflow bottles ---------------------------------------------------------------------
+
+    def save_bottles(self, values=None):
+        """The masses typed in the swap bar (or ``values``: ``{column id: (mass, emptied to)}``)."""
+        run = self.run
+        if not run.weigh:
+            return False
+        if values is None:
+            values, problem = self.bar.bottle_values()
+            if problem:
+                self._warn("Outflow bottles", problem)
+                return False
+        run.record_bottles(self.clock(), values)
+        self.bar.clear_bottles()
+        self._save()
+        self._update_bar(self.clock())
+        self.refresh()
+        return True
+
+    def skip_bottles(self):
+        if self.run.weigh:
+            self.run.skip_bottles(self.clock())
+            self.bar.clear_bottles()
+            self._save()
+            self._update_bar(self.clock())
+            self.refresh()
 
     def silence(self):
         self._alarm_silenced = self.alarm_text
@@ -920,14 +1306,27 @@ class SchedulerTab(QWidget):
         if run.swap and run.swap.get("app_paused") and run.swap_overrun(now):
             if st is not None and st.remote and st.ok and not st.head_open:
                 self.done_swap(auto=True)
+        if run.hold and run.hold.get("app_paused") and run.hold_overrun(now):
+            if st is not None and st.remote and st.ok and not st.head_open:
+                self.end_hold(auto=True)
+        if run.status != "running":  # the last swap ended the run
+            self._set_alarm("")
+            self._update_bar(now)
+            return
         alarm = run.alarm(now)
         if alarm and now < self._done_grace_until and run.problem() == "stopped":
             alarm = ""
-        if not host.connected:
-            alarm = (
-                "The app isn't connected to the pump, so it can't watch the column run. "
-                "Connect on the Pump tab."
-            )
+        if host.connected:
+            self._unconnected_since = None
+        else:
+            # Not straight away: the app reconnects by itself a moment after it opens.
+            if self._unconnected_since is None:
+                self._unconnected_since = now
+            if now - self._unconnected_since >= colrun.STOP_ALARM_S:
+                alarm = (
+                    "The app isn't connected to the pump, so it can't watch the column run. "
+                    "Connect on the Pump tab."
+                )
         self._set_alarm(alarm)
         if alarm and alarm != self._alarm_silenced and now - self._alarm_sounded >= ALARM_REPEAT_S:
             self._alarm_sounded = now
@@ -946,7 +1345,9 @@ class SchedulerTab(QWidget):
         back after the pump stopped for lack of answers. Never with the head open or a fault."""
         run = self.run
         check, self._resume_check = self._resume_check, False
-        if not run.auto_restart or run.swap or st.moving or not st.remote or not st.ok or st.head_open:
+        if run.swap or run.hold or st.moving or not st.remote or not st.ok or st.head_open:
+            return
+        if not run.auto_restart:
             return
         pause = run.current_pause()
         if check:
@@ -965,17 +1366,38 @@ class SchedulerTab(QWidget):
             if not text:
                 self._alarm_silenced = ""
             self.host.refresh_alarm()
+        # Discord: once per alarm (the counter in its text doesn't make it a new one), and once
+        # when it clears.
+        key = text.split(" Counter ")[0]
+        if key and key != self._alarm_alerted:
+            self._alarm_alerted = key
+            self._alert("stop", "Column run alarm", text)
+        elif not key and self._alarm_alerted:
+            self._alarm_alerted = ""
+            if self.active():
+                self._alert("running", "The alarm cleared", "The pump is running again.")
 
     # --- the swap bar -------------------------------------------------------------------------
 
     def _update_bar(self, now):
         bar = self.bar
         run = self.run
-        if not self.active():
+        weigh = (
+            run.weigh if run.weigh and run.weigh_bottles and not getattr(run, "read_only", False) else None
+        )
+        if not self.active() and not (weigh and run.status == "ended"):
             bar.hide()
             self._bar_state = None
             return
         cols = run.by_id()
+        if weigh:
+            if self._bottles_for != weigh["t"]:
+                self._bottles_for = weigh["t"]
+                bar.clear_bottles()
+            bar.set_bottle_columns([(cid, cols[cid].label()) for cid in weigh["columns"] if cid in cols])
+        bar.bottles.setVisible(bool(weigh))
+        bar.done_btn.setText("Resume" if run.hold else "Done")
+        lines = []
         if run.swap:
             swap = run.swap
             changes = [colrun.Change(**c) for c in swap["changes"]]
@@ -993,26 +1415,52 @@ class SchedulerTab(QWidget):
                     "cartridges, press "
                     "<b>Done</b>, then start the pump at the touchscreen."
                 )
-            bar.label.setText(f"<b>Swap in progress</b> ({took})<br>• {text}<br>{how}")
+            ids = run.put_on(changes)
+            put_on = f"<br>Put on: {html.escape(', '.join(ids))}" if ids else ""
+            lines.append(f"<b>Swap in progress</b> ({took})<br>• {text}{put_on}<br>{how}")
             state = "swap"
-        else:
-            visit, due, state = run.visit_due(now)
-            if state not in ("soon", "due"):
-                bar.hide()
-                self._bar_state = state
-                return
-            text = colrun.visit_text(visit, cols, sep="<br>• ")
-            if state == "due":
-                late = now - due
-                lateness = f", {colrun.fmt_duration(late)} late" if late >= 60 else ""
-                head = f"<b>Swap due now</b> ({colrun.fmt_when(due)}{lateness})"
+        elif run.hold:
+            hold = run.hold
+            took = colrun.fmt_duration(now - hold["started"])
+            if hold.get("app_paused"):
+                back = colrun.fmt_when(hold["started"] + run.resume_min * 60)
+                how = f"Press <b>Resume</b> when you're done. It resumes by itself at {back}."
             else:
-                head = f"<b>Swap due at {colrun.fmt_when(due)}</b> (in {colrun.fmt_duration(due - now)})"
-            bar.label.setText(f"{head}<br>• {text}")
-        swapping = state == "swap"
-        bar.start_btn.setVisible(not swapping)
+                how = (
+                    "The pump is in local mode: <b>pause it at its touchscreen</b>, then press "
+                    "<b>Resume</b> and start it at the touchscreen when you're done."
+                )
+            lines.append(f"<b>Pump paused</b> for {html.escape(hold['reason'])} ({took}). {how}")
+            state = "hold"
+        else:
+            visit, due, state = run.visit_due(now) if self.active() else (None, None, None)
+            if state in ("soon", "due"):
+                text = colrun.visit_text(visit, cols, sep="<br>• ")
+                if state == "due":
+                    late = now - due
+                    lateness = f", {colrun.fmt_duration(late)} late" if late >= 60 else ""
+                    head = f"<b>Swap due now</b> ({colrun.fmt_when(due)}{lateness})"
+                else:
+                    head = f"<b>Swap due at {colrun.fmt_when(due)}</b> (in {colrun.fmt_duration(due - now)})"
+                ids = run.put_on(visit.changes)
+                put_on = f"<br>Put on: {html.escape(', '.join(ids))}" if ids else ""
+                lines.append(f"{head}<br>• {text}{put_on}")
+        if weigh and state != "swap":
+            lines.insert(
+                0,
+                f"<b>Weigh the outflow bottles</b> (swap at {colrun.fmt_when(weigh['t'])}) and type their "
+                "masses below. If you empty a bottle into waste, type its mass after emptying too.",
+            )
+        if not lines:
+            bar.hide()
+            self._bar_state = state
+            return
+        bar.label.setText("<br>".join(lines))
+        swapping = state in ("swap", "hold")
+        bar.start_btn.setVisible(state in ("soon", "due"))
         bar.done_btn.setVisible(swapping)
-        bar.cancel_btn.setVisible(swapping)
+        bar.cancel_btn.setVisible(state == "swap")
+        bar.who.setVisible(state in ("soon", "due", "swap"))
         bar.who.setEnabled(not swapping)
         if bar.who.count() == 0 or (bar.who.property("items") != self._who_items()):
             current = bar.who.currentText()
@@ -1031,11 +1479,29 @@ class SchedulerTab(QWidget):
                 self.host.log_msg(
                     "Column run: " + ("a swap is due now." if state == "due" else "a swap is due soon.")
                 )
+                self._alert_visit(state, visit, due, now)
             self._bar_state = state
         elif state == "due" and now - self._bar_sounded >= OVERDUE_REPEAT_S:
             play("warn")
             QApplication.alert(self.window(), 0)
             self._bar_sounded = now
+        if state == "due" and now - self._due_alerted >= DUE_REMIND_S:
+            self._alert_visit("late", visit, due, now)
+
+    def _alert_visit(self, state, visit, due, now):
+        cols = self.run.by_id()
+        body = colrun.visit_text(visit, cols, sep="\n")
+        ids = self.run.put_on(visit.changes)
+        fields = [("Put on", "\n".join(ids))] if ids else []
+        if state == "soon":
+            self._alert("soon", f"Swap due at {colrun.fmt_when(due)}", body, fields)
+            return
+        self._due_alerted = now
+        if state == "due":
+            self._alert("due", f"Swap due now ({colrun.fmt_when(due)})", body, fields)
+        else:
+            late = colrun.fmt_duration(now - due)
+            self._alert("due", f"Swap still not done: due {colrun.fmt_when(due)}, {late} late", body, fields)
 
     # --- set-up page ----------------------------------------------------------------------------
 
@@ -1044,6 +1510,9 @@ class SchedulerTab(QWidget):
         self._refreshing = True
         try:
             self.name_edit.setText(run.name)
+            self.run_id_edit.setText(run.run_id)
+            self.bottles_box.setChecked(run.weigh_bottles)
+            self._fill_discord()
             self.planned_edit.setDateTime(_qdt(run.start or run.planned_start or self.clock()))
             self.limit_spin.setValue(run.limit_ml)
             first, last = run.staffed or (0, 24)
@@ -1099,7 +1568,7 @@ class SchedulerTab(QWidget):
         setup = run.status == "setup" and not getattr(run, "read_only", False)
         for w in (
             self.name_edit,
-            self.load_csv_btn,
+            self.run_id_edit,
             self.add_col_btn,
             self.remove_col_btn,
             self.columns_table,
@@ -1114,8 +1583,10 @@ class SchedulerTab(QWidget):
             self.warn_spin,
             self.resume_spin,
             self.restart_box,
+            self.bottles_box,
         ):
             w.setEnabled(live)
+        self.load_csv_btn.setEnabled(not getattr(run, "read_only", False))
         if run.status == "running":
             self.setup_note.setText(
                 "The run is going: its columns and schedules are fixed. The limit, staffed hours and "
@@ -1141,6 +1612,20 @@ class SchedulerTab(QWidget):
             for n, fr in sorted(self.schedules.items())
         )
         self.schedules_label.setText(names or "none loaded yet")
+        pinned = sum(len(f.changes) for fr in self.schedules.values() for f in fr)
+        swap_list = self._config().get("column_run_swap_list", "")
+        if pinned:
+            self.swap_list_label.setText(
+                f"Cartridge changes from the swap list{' ' + swap_list if swap_list else ''}: {pinned}. "
+                "Fractions without one get the SOP's rule (the swap time nearest an even split)."
+            )
+        elif self.schedules:
+            self.swap_list_label.setText(
+                "No swap list loaded: cartridge changes follow the SOP's rule (the swap time nearest an even "
+                "split)."
+            )
+        else:
+            self.swap_list_label.setText("")
 
     def _setup_changed(self):
         if self._refreshing:
@@ -1150,6 +1635,11 @@ class SchedulerTab(QWidget):
             return
         if run.status == "setup":
             run.name = self.name_edit.text().strip() or run.name
+            run.run_id = (
+                colrun.safe_name(self.run_id_edit.text()).replace(" ", "")
+                if self.run_id_edit.text().strip()
+                else ""
+            )
             run.planned_start = float(self.planned_edit.dateTime().toSecsSinceEpoch())
         run.limit_ml = self.limit_spin.value()
         first, last = self.staffed_from.value(), self.staffed_to.value()
@@ -1157,6 +1647,9 @@ class SchedulerTab(QWidget):
         run.warn_min = self.warn_spin.value()
         run.resume_min = self.resume_spin.value()
         run.auto_restart = self.restart_box.isChecked()
+        run.weigh_bottles = self.bottles_box.isChecked()
+        if not run.weigh_bottles:
+            run.weigh = None
         self._save()
         self._update_setup_state()
         self.refresh()
@@ -1209,22 +1702,60 @@ class SchedulerTab(QWidget):
         self._update_setup_state()
         self.refresh()
 
-    def cmd_load_schedule(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load a fraction schedule", "", "CSV files (*.csv);;All files (*)"
+    def cmd_load_schedule(self):  # the 2.0 name
+        self.cmd_load_plan()
+
+    def cmd_load_plan(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Load the plan's CSVs (schedules and swap list)", "", "CSV files (*.csv);;All files (*)"
         )
-        if not path:
-            return
-        try:
-            fractions = colrun.load_schedule(path)
-        except (OSError, UnicodeDecodeError, colrun.ScheduleError) as e:
-            self._warn("Load schedule", str(e))
-            return
-        name = os.path.splitext(os.path.basename(path))[0]
-        self.add_schedule(name, fractions)
-        self.host.log_msg(
-            f"Loaded schedule {name}: {len(fractions)} fractions, {colrun.fmt_hours(fractions[-1].end_h)} h."
-        )
+        if paths:
+            self.load_plan_files(paths)
+
+    def load_plan_files(self, paths):
+        """Load schedule CSVs and a swap list together: the schedules first, then the swap list's
+        cartridge changes put in them and its swaps checked against them. Returns (what was
+        loaded, problems)."""
+        loaded, problems, lists, names = [], [], [], []
+        for path in paths:
+            name = os.path.splitext(os.path.basename(path))[0]
+            try:
+                with open(path, encoding="utf-8-sig", newline="") as f:
+                    text = f.read()
+                if colrun.is_swap_list(text):
+                    lists.append((name, colrun.parse_swap_list(text, name)))
+                    continue
+                fractions = colrun.parse_schedule(text, name)
+            except (OSError, UnicodeDecodeError, colrun.ScheduleError) as e:
+                problems.append(str(e))
+                continue
+            self.schedules[name] = fractions
+            names.append(name)
+            loaded.append(f"{name} ({len(fractions)} fractions, {colrun.fmt_hours(fractions[-1].end_h)} h)")
+        # A swap list goes with the schedules picked with it (all of them if it came alone).
+        target = {n: self.schedules[n] for n in names} if names else self.schedules
+        for name, items in lists[-1:]:
+            count, trouble = colrun.apply_swap_list(items, target)
+            problems.extend(f"{name}: {t}" for t in trouble)
+            self._config()["column_run_swap_list"] = name
+            loaded.append(f"{name} ({len(items)} pauses, {count} cartridge changes put in the schedules)")
+        if len(lists) > 1:
+            problems.append("Only one swap list can be used: the last one picked was.")
+        if self.run.status == "setup":
+            for col in self.run.columns:
+                if col.schedule in self.schedules:
+                    col.fractions = copy.deepcopy(self.schedules[col.schedule])
+        elif loaded:
+            problems.append("The run going keeps its own schedules: these are for the next run.")
+        self._save()
+        self._fill_columns()
+        self._update_setup_state()
+        self.refresh()
+        if loaded:
+            self.host.log_msg("Loaded " + "; ".join(loaded) + ".")
+        if problems:
+            self._warn("Load plan CSVs", "\n".join(problems))
+        return loaded, problems
 
     def cmd_add_column(self):
         if self.run.status != "setup":
@@ -1357,14 +1888,105 @@ class SchedulerTab(QWidget):
 
     # --- log notes ------------------------------------------------------------------------------
 
-    def _note_edited(self, item):
-        if self._refreshing or item.column() != LOG_SHOWN.index("Notes"):
+    def _log_edited(self, item):
+        if self._refreshing:
+            return
+        key = LOG_SHOWN[item.column()]
+        if key not in LOG_EDITABLE:
             return
         index = item.data(Qt.ItemDataRole.UserRole)
         if index is None or not (0 <= index < len(self.run.rows)):
             return
-        self.run.rows[index]["notes"] = item.text().strip()
+        row = self.run.rows[index]
+        text = item.text().strip()
+        if key == "Notes":
+            row["notes"] = text
+        else:
+            field = "bottle_start" if key == "Bottle start (g)" else "bottle_end"
+            try:
+                row[field] = float(text.replace(",", ".")) if text else None
+            except ValueError:
+                self._warn("Fraction log", f"{key}: that isn't a number.")
+                return
+            self.run.log(
+                self.clock(),
+                f"{key} of {row['column']} {row['fraction']} typed in the log: {text or 'cleared'}.",
+            )
         self._save()
+
+    # --- Discord ------------------------------------------------------------------------------
+
+    def _discord(self):
+        return discord_notify.settings(self._config().get("column_run_discord"))
+
+    def _webhook(self):
+        return (getattr(self.host, "secrets_data", None) or {}).get("discord_webhook", "")
+
+    def _fill_discord(self):
+        cfg = self._discord()
+        was, self._refreshing = self._refreshing, True
+        try:
+            self.discord_on.setChecked(cfg["enabled"])
+            self.webhook_edit.setText(self._webhook())
+            self.mention_edit.setText(cfg["mention_id"])
+            self.mention_kind.setCurrentIndex(max(0, self.mention_kind.findData(cfg["mention_kind"])))
+        finally:
+            self._refreshing = was
+
+    def _discord_changed(self):
+        if self._refreshing:
+            return
+        saved = dict(self._config().get("column_run_discord") or {})
+        saved["enabled"] = self.discord_on.isChecked()
+        saved["mention_id"] = self.mention_edit.text().strip()
+        saved["mention_kind"] = self.mention_kind.currentData()
+        self._config()["column_run_discord"] = saved
+        self.host.save_all_settings()
+        url = self.webhook_edit.text().strip()
+        secrets = getattr(self.host, "secrets_data", None)
+        if secrets is not None and url != secrets.get("discord_webhook", ""):
+            secrets["discord_webhook"] = url
+            self.host.save_secrets()
+        problem = (discord_notify.check_url(url) if url else "") or discord_notify.check_mention(
+            saved["mention_id"]
+        )
+        self.alert_status.setText(
+            f"<span style='color:#ff9b6b;'>{html.escape(problem)}</span>" if problem else ""
+        )
+
+    def _alert(self, event, title, body="", fields=(), test=False, on_done=None):
+        """Send one alert to Discord if it's switched on for ``event`` (``test``: always)."""
+        cfg = self._discord()
+        url = self._webhook()
+        if not url or (not test and (not cfg["enabled"] or not cfg["events"].get(event, False))):
+            return False
+        note = discord_notify.Note(
+            event, title, body, list(fields), ping=test or cfg["pings"].get(event, False)
+        )
+        footer = f"{self.run.name} · {self.computer}"
+        return self.notifier.send(url, note, cfg["mention_id"], cfg["mention_kind"], footer, on_done)
+
+    def send_test_alert(self):
+        self._discord_changed()
+        url = self._webhook()
+        problem = discord_notify.check_url(url)
+        if problem:
+            self.alert_status.setText(f"<span style='color:#ff9b6b;'>{html.escape(problem)}</span>")
+            return False
+        self.alert_status.setText("Sending…")
+        return self._alert(
+            "test",
+            "Test alert from the Masterflex pump app",
+            "If this reached your phone, swap and stop alerts will too.",
+            test=True,
+            on_done=lambda ok, problem: self._signals.test_result.emit(ok, problem),
+        )
+
+    def _test_result(self, ok, problem):
+        if ok:
+            self.alert_status.setText("Sent: check Discord (and your phone).")
+        else:
+            self.alert_status.setText(f"<span style='color:#ff9b6b;'>Not sent: {html.escape(problem)}</span>")
 
     # --- refreshing -----------------------------------------------------------------------------
 
@@ -1372,9 +1994,12 @@ class SchedulerTab(QWidget):
         now = self.clock() if now is None else now
         run = self.run
         if run.status == "running":
-            elapsed = colrun.fmt_duration(now - run.start)
+            if run.start > now:
+                elapsed = f"time zero in {colrun.fmt_duration(run.start - now)}"
+            else:
+                elapsed = f"running for {colrun.fmt_duration(now - run.start)}"
             alarm = " <span style='color:#ff6b6b;'>⚠ alarm</span>" if self.alarm_text else ""
-            self.status_label.setText(f"<b>{html.escape(run.name)}</b>: running for {elapsed}{alarm}")
+            self.status_label.setText(f"<b>{html.escape(run.name)}</b>: {elapsed}{alarm}")
         elif run.status == "ended":
             self.status_label.setText(f"<b>{html.escape(run.name)}</b>: ended {colrun.fmt_stamp(run.ended)}")
         else:
@@ -1405,6 +2030,7 @@ class SchedulerTab(QWidget):
         self.end_run_btn.setEnabled(running)
         self.silence_btn.setVisible(bool(self.alarm_text) and self.alarm_text != self._alarm_silenced)
         self.resume_btn.setVisible(running and run.problem() in ("stopped", "head", "fault") and not run.swap)
+        self.hold_btn.setEnabled(running and not run.swap and not run.hold)
         self.open_folder_btn.setEnabled(bool(run.folder))
         if run.status == "setup":
             visit = run.next_visit()
@@ -1422,6 +2048,10 @@ class SchedulerTab(QWidget):
             visit, due, state = run.visit_due(now)
             if run.swap:
                 self.next_label.setText("<b>Swap in progress</b>: see the orange bar.")
+            elif run.hold:
+                self.next_label.setText(
+                    f"<b>Paused</b> for {html.escape(run.hold['reason'])}: see the orange bar."
+                )
             elif visit is None:
                 self.next_label.setText("No more visits.")
             else:
@@ -1438,7 +2068,7 @@ class SchedulerTab(QWidget):
         for r, item in enumerate(rows):
             col, row = item["column"], item["row"]
             if item["finished"]:
-                cells = [col.label(), col.channel, "finished", "", "", "", f"{item['bv']:.0f}", ""]
+                cells = [col.label(), col.channel, "finished", "", "", "", _small(item["bv"]), ""]
             elif row is None:
                 first = col.fractions[0].name if col.fractions else "(no schedule)"
                 cells = [col.label(), col.channel, first, "1", "", "", "", ""]
@@ -1453,10 +2083,10 @@ class SchedulerTab(QWidget):
                     col.label(),
                     col.channel,
                     col.fractions[row["frac"]].name,
-                    row["cartridge"],
+                    colrun.cart_letter(row["cartridge"]),
                     colrun.fmt_when(row["start_t"], now),
-                    f"{item['in_cartridge_ml']:.0f} of {run.limit_ml:.0f}",
-                    f"{item['bv']:.0f}",
+                    f"{_small(item['in_cartridge_ml'])} of {run.limit_ml:.0f}",
+                    _small(item["bv"]),
                     nxt_text,
                 ]
             for c, value in enumerate(cells):
@@ -1523,12 +2153,17 @@ class SchedulerTab(QWidget):
             for r, row in enumerate(reversed(rows)):
                 index = len(rows) - 1 - r
                 for c, key in enumerate(LOG_SHOWN):
-                    item = _item(row.get(key, ""), editable=key == "Notes")
-                    if key == "Notes":
+                    item = _item(row.get(key, ""), editable=key in LOG_EDITABLE)
+                    if key in LOG_EDITABLE:
                         item.setData(Qt.ItemDataRole.UserRole, index)
                     table.setItem(r, c, item)
         finally:
             self._refreshing = False
+        if rows and self._log_fitted != id(run):  # fit the columns once a run has rows
+            self._log_fitted = id(run)
+            table.resizeColumnsToContents()
+            id_col = LOG_SHOWN.index("Cartridge ID")
+            table.setColumnWidth(id_col, table.columnWidth(id_col) + 30)  # later IDs can be wider
 
     # --- helpers --------------------------------------------------------------------------------
 
