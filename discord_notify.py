@@ -40,6 +40,7 @@ EVENTS = {
     "running": ("The alarm cleared: the pump is running again", True, False),
     "resumed": ("Done wasn't pressed: the pump resumed by itself", True, True),
     "run": ("The run started, a column finished, the run ended", True, False),
+    "summary": ("The morning summary (07:00): today's visits", True, False),
 }
 COLORS = {
     "due": 0xE67E22,  # the orange of the swap bar
@@ -48,6 +49,7 @@ COLORS = {
     "running": 0x28A745,
     "resumed": 0xE67E22,
     "run": 0x3498DB,
+    "summary": 0x95A5A6,
     "test": 0x5865F2,
 }
 BOT_NAME = "Masterflex Pump"

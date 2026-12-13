@@ -76,6 +76,7 @@ from PyQt6.QtWidgets import (
 
 import colrun
 import discord_notify
+import ntfy_notify
 import protocol as proto
 
 log = logging.getLogger("masterflex_pump")
@@ -86,6 +87,8 @@ ALARM_REPEAT_S = 15  # an alarm sounds again this often until it's silenced
 OVERDUE_REPEAT_S = 600  # an overdue visit flashes and sounds again this often
 DONE_GRACE_S = 60  # after Done in local mode, this long to start the pump before it's an alarm
 DUE_REMIND_S = 900  # a swap still not started is sent to Discord again this often
+SUMMARY_HOUR = 7  # the morning summary goes out at 07:00...
+SUMMARY_UNTIL_HOUR = 10  # ...or as soon after as the app is open, until 10:00
 MAX_T0_AHEAD_S = 2 * 3600  # time zero can be set this far ahead (the inlet line's delay)
 HOLD_REASONS = [
     "Tighten a fitting",
@@ -405,7 +408,7 @@ class HoldDialog(QDialog):
 
 
 class _Signals(QObject):
-    test_result = pyqtSignal(bool, str)  # from the Discord thread to the window
+    test_result = pyqtSignal(str, bool, str)  # channel, sent, problem: from the senders' threads
 
 
 class WhenDialog(QDialog):
@@ -470,7 +473,15 @@ class SchedulerTab(QWidget):
         self._log_fitted = None
         self._due_alerted = 0.0
         self._bottles_for = None  # the swap whose bottles the bar's boxes are for
+        self.remote_sink = None  # set while a remote command runs (remote_ui.RemoteHost)
         self.notifier = discord_notify.Notifier()
+        self.ntfy = ntfy_notify.Notifier()
+        self.rota = ntfy_notify.Rota(getattr(host, "duty_rota_path", "") or "")
+        self.heartbeat = ntfy_notify.Heartbeat(
+            lambda: self._secrets().get("healthchecks_url", ""), lambda: self._ntfy()["heartbeat"]
+        )
+        self.heartbeat.start()
+        self._test_results = {}
         self._signals = _Signals()
         self._signals.test_result.connect(self._test_result)
         self.bar = SwapBar()
@@ -722,7 +733,7 @@ class SchedulerTab(QWidget):
         return scroll
 
     def _build_alerts_box(self):
-        box = QGroupBox("Phone alerts (Discord)")
+        box = QGroupBox("Phone alerts (Discord and ntfy)")
         form = QGridLayout(box)
         self.discord_on = QCheckBox("Send alerts to Discord")
         self.discord_on.setToolTip(
@@ -759,12 +770,56 @@ class SchedulerTab(QWidget):
         self.mention_kind.addItem("a role", "role")
         self.mention_kind.currentIndexChanged.connect(lambda *_: self._discord_changed())
         form.addWidget(self.mention_kind, 2, 2)
+        # ntfy: a push to every phone subscribed to the topic (ntfy_notify.py)
+        self.ntfy_on = QCheckBox("Send alerts to ntfy (the ntfy app on each phone)")
+        self.ntfy_on.setToolTip(
+            "The same alerts, plus a summary of the day's visits at 07:00. Each person installs the free "
+            "ntfy app and adds the topic below; no account needed."
+        )
+        self.ntfy_on.toggled.connect(lambda *_: self._discord_changed())
+        form.addWidget(self.ntfy_on, 3, 0, 1, 4)
+        self.topic_edit = QLineEdit()
+        self.topic_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.topic_edit.setPlaceholderText("press Make a topic")
+        self.topic_edit.setToolTip(
+            "Anyone who knows the topic can read the alerts, so it's long and random. Kept in "
+            "secrets.json on this computer, never in the repo or the logs."
+        )
+        self.topic_edit.editingFinished.connect(lambda: self._discord_changed())
+        form.addWidget(QLabel("Topic:"), 4, 0)
+        form.addWidget(self.topic_edit, 4, 1)
+        self.make_topic_btn = QPushButton("Make a topic")
+        self.make_topic_btn.clicked.connect(lambda: self.cmd_make_topic())
+        form.addWidget(self.make_topic_btn, 4, 2)
+        self.topic_show = QCheckBox("Show")
+        self.topic_show.toggled.connect(
+            lambda on: self.topic_edit.setEchoMode(
+                QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password
+            )
+        )
+        form.addWidget(self.topic_show, 4, 3)
+        self.click_edit = QLineEdit()
+        self.click_edit.setPlaceholderText("https://… (optional)")
+        self.click_edit.setToolTip("Opens when an alert is tapped: the run sheet with the swap list")
+        self.click_edit.editingFinished.connect(lambda: self._discord_changed())
+        form.addWidget(QLabel("Run sheet link:"), 5, 0)
+        form.addWidget(self.click_edit, 5, 1, 1, 3)
+        self.ping_edit = QLineEdit()
+        self.ping_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ping_edit.setPlaceholderText("https://hc-ping.com/… (optional)")
+        self.ping_edit.setToolTip(
+            "A Healthchecks.io check's ping URL. The app pings it every 5 minutes while it's open; if the "
+            "pings stop (app closed or crashed, PC off, network down), Healthchecks.io alerts you by itself."
+        )
+        self.ping_edit.editingFinished.connect(lambda: self._discord_changed())
+        form.addWidget(QLabel("Heartbeat:"), 6, 0)
+        form.addWidget(self.ping_edit, 6, 1, 1, 3)
         self.test_alert_btn = QPushButton("Send test alert")
         self.test_alert_btn.clicked.connect(lambda: self.send_test_alert())
-        form.addWidget(self.test_alert_btn, 3, 0)
+        form.addWidget(self.test_alert_btn, 7, 0)
         self.alert_status = QLabel()
         self.alert_status.setWordWrap(True)
-        form.addWidget(self.alert_status, 3, 1, 1, 3)
+        form.addWidget(self.alert_status, 7, 1, 1, 3)
         form.setColumnStretch(1, 1)
         return box
 
@@ -1313,6 +1368,7 @@ class SchedulerTab(QWidget):
             self._set_alarm("")
             self._update_bar(now)
             return
+        self._maybe_summary(now)
         alarm = run.alarm(now)
         if alarm and now < self._done_grace_until and run.problem() == "stopped":
             alarm = ""
@@ -1501,7 +1557,13 @@ class SchedulerTab(QWidget):
             self._alert("due", f"Swap due now ({colrun.fmt_when(due)})", body, fields)
         else:
             late = colrun.fmt_duration(now - due)
-            self._alert("due", f"Swap still not done: due {colrun.fmt_when(due)}, {late} late", body, fields)
+            self._alert(
+                "due",
+                f"Swap still not done: due {colrun.fmt_when(due)}, {late} late",
+                body,
+                fields,
+                priority=ntfy_notify.LATE_PRIORITY,
+            )
 
     # --- set-up page ----------------------------------------------------------------------------
 
@@ -1725,6 +1787,11 @@ class SchedulerTab(QWidget):
                 if colrun.is_swap_list(text):
                     lists.append((name, colrun.parse_swap_list(text, name)))
                     continue
+                if colrun.is_cartridge_list(text):
+                    loaded.append(
+                        self._load_cartridge_list(name, colrun.parse_cartridge_list(text, name), problems)
+                    )
+                    continue
                 fractions = colrun.parse_schedule(text, name)
             except (OSError, UnicodeDecodeError, colrun.ScheduleError) as e:
                 problems.append(str(e))
@@ -1745,6 +1812,15 @@ class SchedulerTab(QWidget):
             for col in self.run.columns:
                 if col.schedule in self.schedules:
                     col.fractions = copy.deepcopy(self.schedules[col.schedule])
+            for col in self.run.columns:
+                most = colrun.largest_cartridge_ml(col.fractions, col.flow_ml_min) if col.fractions else 0
+                if most > self.run.limit_ml + 0.5:
+                    problems.append(
+                        f"Column {col.label()}: a planned cartridge takes {most:.0f} mL at "
+                        f"{col.flow_ml_min:g} mL/min, above the limit ({self.run.limit_ml:.0f} mL), so the "
+                        "app would add cartridge changes. Set the limit on the Setup page to at least that "
+                        "if the plan is right."
+                    )
         elif loaded:
             problems.append("The run going keeps its own schedules: these are for the next run.")
         self._save()
@@ -1756,6 +1832,28 @@ class SchedulerTab(QWidget):
         if problems:
             self._warn("Load plan CSVs", "\n".join(problems))
         return loaded, problems
+
+    def _load_cartridge_list(self, name, columns, problems):
+        """A plan with one row per cartridge: a schedule per column, picked for the run's column
+        with that ID (while setting up), with the plan's cartridge IDs and back-ups."""
+        by_id = self.run.by_id()
+        by_channel = {str(c.channel): c for c in self.run.columns}
+        picked = []
+        for cid, (media, fractions) in columns.items():
+            sched = f"{name} col {cid}"
+            self.schedules[sched] = fractions
+            col = by_id.get(cid) or by_channel.get(cid)  # the plan's column 1 is channel 1
+            if col is None:
+                problems.append(f"{name}: the run has no column {cid}; its schedule is {sched}.")
+            elif self.run.status == "setup":
+                col.schedule = sched
+                if media and not col.material:
+                    col.material = media
+                picked.append(col.id)
+        backups = sum(len(f.backups) for _, fr in columns.values() for f in fr)
+        extra = f", {backups} back-ups" if backups else ""
+        where = f", picked for columns {', '.join(picked)}" if picked else ""
+        return f"{name} ({len(columns)} columns{extra}{where})"
 
     def cmd_add_column(self):
         if self.run.status != "setup":
@@ -1919,19 +2017,39 @@ class SchedulerTab(QWidget):
     def _discord(self):
         return discord_notify.settings(self._config().get("column_run_discord"))
 
+    def _ntfy(self):
+        return ntfy_notify.settings(self._config().get("column_run_ntfy"))
+
+    def _secrets(self):
+        secrets = getattr(self.host, "secrets_data", None)
+        return secrets if isinstance(secrets, dict) else {}
+
     def _webhook(self):
-        return (getattr(self.host, "secrets_data", None) or {}).get("discord_webhook", "")
+        return self._secrets().get("discord_webhook", "")
+
+    def _topic(self):
+        return self._secrets().get("ntfy_topic", "")
 
     def _fill_discord(self):
-        cfg = self._discord()
+        cfg, ncfg = self._discord(), self._ntfy()
         was, self._refreshing = self._refreshing, True
         try:
             self.discord_on.setChecked(cfg["enabled"])
             self.webhook_edit.setText(self._webhook())
             self.mention_edit.setText(cfg["mention_id"])
             self.mention_kind.setCurrentIndex(max(0, self.mention_kind.findData(cfg["mention_kind"])))
+            self.ntfy_on.setChecked(ncfg["enabled"])
+            self.topic_edit.setText(self._topic())
+            self.click_edit.setText(ncfg["click"])
+            self.ping_edit.setText(self._secrets().get("healthchecks_url", ""))
         finally:
             self._refreshing = was
+
+    def _set_secret(self, key, value):
+        secrets = getattr(self.host, "secrets_data", None)
+        if secrets is not None and value != secrets.get(key, ""):
+            secrets[key] = value
+            self.host.save_secrets()
 
     def _discord_changed(self):
         if self._refreshing:
@@ -1941,52 +2059,153 @@ class SchedulerTab(QWidget):
         saved["mention_id"] = self.mention_edit.text().strip()
         saved["mention_kind"] = self.mention_kind.currentData()
         self._config()["column_run_discord"] = saved
+        nsaved = dict(self._config().get("column_run_ntfy") or {})
+        nsaved["enabled"] = self.ntfy_on.isChecked()
+        nsaved["click"] = self.click_edit.text().strip()
+        self._config()["column_run_ntfy"] = nsaved
         self.host.save_all_settings()
         url = self.webhook_edit.text().strip()
-        secrets = getattr(self.host, "secrets_data", None)
-        if secrets is not None and url != secrets.get("discord_webhook", ""):
-            secrets["discord_webhook"] = url
-            self.host.save_secrets()
-        problem = (discord_notify.check_url(url) if url else "") or discord_notify.check_mention(
-            saved["mention_id"]
-        )
+        topic = self.topic_edit.text().strip()
+        ping = self.ping_edit.text().strip()
+        self._set_secret("discord_webhook", url)
+        self._set_secret("ntfy_topic", topic)
+        self._set_secret("healthchecks_url", ping)
+        problems = [
+            (discord_notify.check_url(url) if url else "")
+            or discord_notify.check_mention(saved["mention_id"]),
+            ntfy_notify.check_topic(topic) if (topic or nsaved["enabled"]) else "",
+            ntfy_notify.check_click(nsaved["click"]),
+            ntfy_notify.check_ping_url(ping),
+        ]
+        problem = " ".join(p for p in problems if p)
         self.alert_status.setText(
             f"<span style='color:#ff9b6b;'>{html.escape(problem)}</span>" if problem else ""
         )
 
-    def _alert(self, event, title, body="", fields=(), test=False, on_done=None):
-        """Send one alert to Discord if it's switched on for ``event`` (``test``: always)."""
+    def cmd_make_topic(self):
+        if self.topic_edit.text().strip() and not self.host._confirm(
+            "Make a new topic?",
+            "Phones subscribed to the old topic stop getting alerts until they add the new one. "
+            "Make a new one?",
+        ):
+            return
+        self.topic_edit.setText(ntfy_notify.new_topic())
+        self.topic_show.setChecked(True)
+        self._discord_changed()
+
+    def _alert(self, event, title, body="", fields=(), test=False, on_done=None, priority=None):
+        """Send one alert to Discord and to ntfy, each if it's switched on for ``event`` (``test``:
+        always, to whichever is set up). An alert starts with the name of whoever is on duty when
+        the rota has one. ``on_done(channel, sent, problem)`` hears from each. True if any went."""
+        name = "" if test else self.rota.on_duty(self.clock())
+        if name:
+            title = f"{name}: {title}"
+        sent = False
         cfg = self._discord()
         url = self._webhook()
-        if not url or (not test and (not cfg["enabled"] or not cfg["events"].get(event, False))):
-            return False
-        note = discord_notify.Note(
-            event, title, body, list(fields), ping=test or cfg["pings"].get(event, False)
-        )
-        footer = f"{self.run.name} · {self.computer}"
-        return self.notifier.send(url, note, cfg["mention_id"], cfg["mention_kind"], footer, on_done)
+        if url and (test or (cfg["enabled"] and cfg["events"].get(event, False))):
+            note = discord_notify.Note(
+                event, title, body, list(fields), ping=test or cfg["pings"].get(event, False)
+            )
+            footer = f"{self.run.name} · {self.computer}"
+            done = (lambda ok, why: on_done("Discord", ok, why)) if on_done else None
+            sent |= bool(self.notifier.send(url, note, cfg["mention_id"], cfg["mention_kind"], footer, done))
+        ncfg = self._ntfy()
+        topic = self._topic()
+        if topic and (test or (ncfg["enabled"] and ncfg["events"].get(event, False))):
+            note = ntfy_notify.Note(
+                event if event in ntfy_notify.EVENTS else "test",
+                title,
+                body,
+                list(fields),
+                priority,
+                ncfg["click"],
+            )
+            done = (lambda ok, why: on_done("ntfy", ok, why)) if on_done else None
+            sent |= bool(self.ntfy.send(ncfg["server"], topic, note, done))
+        return sent
 
     def send_test_alert(self):
         self._discord_changed()
-        url = self._webhook()
-        problem = discord_notify.check_url(url)
+        url, topic = self._webhook(), self._topic()
+        problem = (discord_notify.check_url(url) if url else "") or (
+            ntfy_notify.check_topic(topic) if topic else ""
+        )
+        if not url and not topic:
+            problem = "Set up Discord (a webhook) or ntfy (a topic) first."
         if problem:
             self.alert_status.setText(f"<span style='color:#ff9b6b;'>{html.escape(problem)}</span>")
             return False
+        self._test_results = {name: None for name, on in (("Discord", url), ("ntfy", topic)) if on}
         self.alert_status.setText("Sending…")
         return self._alert(
             "test",
             "Test alert from the Masterflex pump app",
             "If this reached your phone, swap and stop alerts will too.",
             test=True,
-            on_done=lambda ok, problem: self._signals.test_result.emit(ok, problem),
+            on_done=lambda channel, ok, problem: self._signals.test_result.emit(channel, ok, problem),
         )
 
-    def _test_result(self, ok, problem):
-        if ok:
-            self.alert_status.setText("Sent: check Discord (and your phone).")
-        else:
-            self.alert_status.setText(f"<span style='color:#ff9b6b;'>Not sent: {html.escape(problem)}</span>")
+    def _test_result(self, channel, ok, problem):
+        self._test_results[channel] = (ok, problem)
+        parts = []
+        for name, result in self._test_results.items():
+            if result is None:
+                parts.append(f"{name}: sending…")
+            elif result[0]:
+                parts.append(f"{name}: sent, check your phone.")
+            else:
+                parts.append(
+                    f"<span style='color:#ff9b6b;'>{name}: not sent: {html.escape(result[1])}</span>"
+                )
+        self.alert_status.setText(" ".join(parts))
+
+    def close_alerts(self, timeout=2.0):
+        """Before the app closes: send what's queued (a run-ended alert) first, then stop."""
+        self.heartbeat.stop()
+        self.notifier.close(timeout)
+        self.ntfy.close(timeout)
+
+    # --- the morning summary -------------------------------------------------------------------
+
+    def summary(self, now):
+        """(title, body) of the morning summary for the day of ``now``."""
+        run = self.run
+        day = time.localtime(now)
+        midnight = time.mktime((day.tm_year, day.tm_mon, day.tm_mday, 0, 0, 0, 0, 0, -1))
+        tomorrow = time.mktime((day.tm_year, day.tm_mon, day.tm_mday + 1, 0, 0, 0, 0, 0, -1))
+        cols = run.by_id()
+        lines = []
+        for visit in run.visits():
+            due = run.at(visit.time_h)
+            if due >= tomorrow:
+                break
+            if due < midnight:
+                continue
+            kind = colrun.visit_kind(visit).lower()
+            lines.append(
+                f"{time.strftime('%H:%M', time.localtime(due))} {kind}: {colrun.visit_text(visit, cols)}"
+            )
+        date = time.strftime("%a %d %b", day)
+        count = len(lines)
+        title = f"{date}: {count} visit{'s' if count != 1 else ''}" if count else f"{date}: no visits today"
+        state = self.alarm_text or ("Pump running." if run.problem() is None else "")
+        body = "\n".join(lines + ([state] if state else []))
+        body += "\nNo summary by 07:15 means the app or the lab PC is down: check the pump."
+        return title, body
+
+    def _maybe_summary(self, now):
+        lt = time.localtime(now)
+        if not (SUMMARY_HOUR <= lt.tm_hour < SUMMARY_UNTIL_HOUR):
+            return
+        today = time.strftime("%Y-%m-%d", lt)
+        cfg = self._config()
+        if cfg.get("column_run_summary_day") == today:
+            return
+        cfg["column_run_summary_day"] = today
+        self.host.save_all_settings()
+        title, body = self.summary(now)
+        self._alert("summary", title, body)
 
     # --- refreshing -----------------------------------------------------------------------------
 
@@ -2083,7 +2302,7 @@ class SchedulerTab(QWidget):
                     col.label(),
                     col.channel,
                     col.fractions[row["frac"]].name,
-                    colrun.cart_letter(row["cartridge"]),
+                    row.get("cart_id") or colrun.cart_letter(row["cartridge"]),
                     colrun.fmt_when(row["start_t"], now),
                     f"{_small(item['in_cartridge_ml'])} of {run.limit_ml:.0f}",
                     _small(item["bv"]),
@@ -2175,7 +2394,8 @@ class SchedulerTab(QWidget):
 
     def _warn(self, title, text):
         self.host.log_error(f"{title}: {text}")
-        if QApplication.platformName() != "offscreen":
+        # A remote command (remote_ui.py) gets the warning in its answer: no box pops up here.
+        if self.remote_sink is None and QApplication.platformName() != "offscreen":
             QMessageBox.warning(self, title, text)
 
     def close_question(self):

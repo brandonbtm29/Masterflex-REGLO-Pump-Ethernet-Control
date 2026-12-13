@@ -8,7 +8,8 @@ I'll reply within a week.
 
 ## Security model
 
-This is a desktop app for a lab bench. It is not a server and listens on no ports.
+This is a desktop app for a lab bench. It listens on no ports unless you switch on **Remote**
+(below).
 
 - **EtherNet/IP has no authentication.** Anyone who can reach the pump's IP address can
   start, stop or reconfigure it, with this app or any other EtherNet/IP tool. Keep the pump
@@ -22,6 +23,28 @@ This is a desktop app for a lab bench. It is not a server and listens on no port
   files on your computer. Run logs can contain your experiment notes and metadata, so treat
   them like lab notebook data. None of them are committed to this repository.
 
+- **Remote (off by default)** lets your other computers watch the pump, and control it if you
+  allow that, from their own copy of the app (`remote_api.py`, `remote_ui.py`).
+  - **Where it listens:** only on the computer's Tailscale address (100.x.y.z), port 8651, and it
+    refuses any connection that isn't from a Tailscale address or the computer itself. Never
+    forward or expose that port to the internet. Traffic is plain HTTP inside the tailnet, which
+    Tailscale encrypts.
+  - **Pairing:** every request needs `Authorization: Bearer <token>`. A computer gets its own
+    256-bit token by sending the 6-digit code shown on the pump's computer (Settings → Remote →
+    Pair a computer), which works for 10 minutes and 5 tries, one computer at a time; wrong codes
+    are slowed down. The pump's computer keeps only each token's SHA-256 hash, in
+    `paired_computers.json` in its app folder (gitignored, never synced, readable only by you);
+    **Unpair** stops a token at once. The other computer keeps its token in
+    `remote_credentials.json` in its own app folder (also gitignored and never synced).
+  - **Watch or control:** with "watch" every command is refused (403). With "control" a paired
+    computer can do what the listed buttons do on the pump's computer, nothing else: no settings,
+    files, updates or code. Each command is checked (numbers, ranges, the run's state) and done
+    through the same methods as the buttons, and logged with the computer's name. Requests are
+    at most 64 KB and logged without the token.
+- **Phone alerts** send times, column numbers and cartridge IDs to Discord and ntfy. Anyone who
+  knows an ntfy topic can read it, so the app makes long random topics. The webhook, topic and
+  heartbeat URL live in `secrets.json` (gitignored) and are blanked from error messages.
+
 Things that count as security issues here: the app sending commands you didn't ask for,
 writing outside its data and settings folders, or exposing anything to the network beyond
-the pump connection and the discovery broadcast.
+the pump connection, the discovery broadcast, the alerts and the Remote server described above.
