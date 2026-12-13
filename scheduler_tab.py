@@ -101,11 +101,11 @@ PAGES = ("Run", "Setup", "Calendar", "Log")
 
 BAR_STYLE = (
     "QFrame#swapBar { background: #8a4b00; border: 1px solid #F0A030; border-radius: 4px; }"
-    "QFrame#swapBar QLabel { color: white; font-size: 14px; }"
+    "QFrame#swapBar QLabel { color: white; font-size: 14px; background: transparent; }"
 )
 BAR_DUE_STYLE = (
     "QFrame#swapBar { background: #b85c00; border: 2px solid #FFC060; border-radius: 4px; }"
-    "QFrame#swapBar QLabel { color: white; font-size: 15px; font-weight: bold; }"
+    "QFrame#swapBar QLabel { color: white; font-size: 15px; font-weight: bold; background: transparent; }"
 )
 BIG_BUTTON = "QPushButton { font-weight: bold; padding: 6px 14px; }"
 SEGMENTED = (
@@ -474,6 +474,7 @@ class SchedulerTab(QWidget):
         self._due_alerted = 0.0
         self._bottles_for = None  # the swap whose bottles the bar's boxes are for
         self.remote_sink = None  # set while a remote command runs (remote_ui.RemoteHost)
+        self.page_hook = None  # the window's: told when a page is shown (its rail follows)
         self.notifier = discord_notify.Notifier()
         self.ntfy = ntfy_notify.Notifier()
         self.rota = ntfy_notify.Rota(getattr(host, "duty_rota_path", "") or "")
@@ -531,6 +532,8 @@ class SchedulerTab(QWidget):
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
         self.page_buttons[index].setChecked(True)
+        if self.page_hook:
+            self.page_hook(index)
         self.refresh()
 
     def _build_run_page(self):

@@ -7,6 +7,25 @@ the last, and changes that break existing settings or workflows bump the first.
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-13
+
+The layout release: one window with its sections down the left, as in Balance Streamer.
+
+### Changed
+- **Sections down the left** instead of the Pump and Scheduler tabs: Connect, Controls,
+  Parameters, Run log and Notes for the pump, then Run, Setup, Calendar and Column log for a
+  column run. A section opens in a panel beside the readouts and the event log; clicking it again
+  (or ×) closes the panel. The panel keeps a width for the pump's sections and one for the column
+  run's, and the app opens with the section that was open last time (Run while a column run is
+  going, at first).
+- The readouts and the event log are always on screen; the run history moved to Run log, with the
+  log file buttons and Auto-Log.
+- A dot on **Run** while a swap is due or a column run's alarm is on.
+- Readout tiles switch to two across and smaller text sooner, so they fit beside a wide panel.
+
+### Fixed
+- The swap bar's text no longer sits in a dark box on the dark theme.
+
 ## [2.2.0] - 2026-12-13
 
 The remote release: watch and control the pump from your other computers, phone alerts through

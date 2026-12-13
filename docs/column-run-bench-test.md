@@ -6,9 +6,9 @@ with the tubing in a beaker of water (not on the columns), before the run starts
 an hour and a half, most of it waiting.
 
 Set-up for every step: the app open on the computer that will run the column run, connected to
-the pump, **Continuous** mode, flow **0.25 mL/min** (Pump tab → Apply Parameters).
+the pump, **Continuous** mode, flow **0.25 mL/min** (Parameters → Apply Parameters).
 
-To try the Scheduler first without the pump, type `sim` as the pump address: a pretend pump
+To try the column run sections first without the pump, type `sim` as the pump address: a pretend pump
 answers like the REGLO.
 
 ## 1. Can the app watch the pump in local mode?
@@ -60,7 +60,7 @@ then on again. Does it start running by itself? (The app reports the gap either 
 
 ## 6. Head open
 
-Start a test column run (Scheduler → Setup, any schedule; End run afterwards). While the pump
+Start a test column run (Setup, any schedule; End run afterwards). While the pump
 runs, open the head.
 
 - The status bar says *head open* and the red banner says the head is open, with a sound.
@@ -71,8 +71,8 @@ runs, open the head.
 With the test run going:
 
 1. Remote mode: close the app (it asks first). The pump stops. Reopen it: it reconnects, starts the
-   pump again, and the Run page says how long the app was closed.
-2. Local mode: close the app. The pump keeps running. Reopen: the Run page says the counter
+   pump again, and Run says how long the app was closed.
+2. Local mode: close the app. The pump keeps running. Reopen: Run says the counter
    moved as expected, so the pump kept running.
 
 ## 8. A swap
@@ -82,7 +82,7 @@ minutes, or use **Swap now**.
 
 1. The orange bar appears 15 min before (or at once), with a sound and the taskbar flashing.
 2. **Start swap** pauses the pump (remote mode). All channels stop.
-3. **Done** runs it again. The Log page has the new cartridges.
+3. **Done** runs it again. Column log has the new cartridges.
 4. Start another swap and don't press Done: after 5 min the pump runs again by itself, and the log
    says so.
 

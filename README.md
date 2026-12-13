@@ -24,6 +24,10 @@ any REGLO with Advanced Connectivity (models 78018-10, 78018-12, 78018-40 and si
 
 ## Features
 
+- **One window, sections down the left** (as in Balance Streamer): Connect, Controls, Parameters,
+  Run log and Notes for the pump, then Run, Setup, Calendar and Column log for a column run. Click a
+  section to open it beside the readouts; click it again (or ×) to close it. Start/Stop, alarms and
+  the swap bar stay along the top, and the readouts and the event log are always on screen.
 - **Connect by IP or search the network**: type the pump's address, or let the app find it.
 - **Live dashboard**: flow rate, cumulative volume, run time (and time left in a dispense),
   estimated RPM and batch progress as tiles that all fit on screen, plus run state, remote/local
@@ -50,10 +54,10 @@ any REGLO with Advanced Connectivity (models 78018-10, 78018-12, 78018-40 and si
   bed length, run number, or anything you add) that are written into each log row.
 - **Remembers your settings** between sessions, and can keep them in a synced folder so several
   computers share them.
-- **Scheduler tab for column runs**: several columns on one pump for days or weeks, each with
+- **Column runs**: several columns on one pump for days or weeks, each with
   its own fraction schedule (from CSV). It plans every visit (cartridge changes included, kept
   to staffed hours), warns before each swap, pauses the pump for it, keeps a fraction log, and
-  sounds an alarm for any stop that isn't a swap. See [Column runs](#column-runs-the-scheduler-tab).
+  sounds an alarm for any stop that isn't a swap. See [Column runs](#column-runs).
 - **Remote**: watch the pump, its column run and its log from your other computers' copies of
   the app over Tailscale, and control it if you allow that (Start, Stop, flow, direction, a
   swap's Start and Done, pauses, bottle masses). The computer cabled to the pump stays the only
@@ -117,6 +121,13 @@ In the app: enter the pump's IP address (or click the search button), click **Co
 
 ## Using it
 
+The sections down the left open in the panel beside the readouts: **Connect** (address, Search,
+Connect, Remote…), **Controls** (mode and direction), **Parameters**, **Run log** (the dispense run
+history and the CSV log), **Notes** (notes and metadata tokens), and the column run's **Run**,
+**Setup**, **Calendar** and **Column log**. The panel remembers its width, one for the pump's
+sections and one for the column run's, and the app opens with the section that was open last time.
+A dot on **Run** means a swap is due or a column run's alarm is on.
+
 | Control | What it does |
 |---|---|
 | 🔍 Search | Looks for EtherNet/IP devices on the local network and fills in the pump's address |
@@ -136,14 +147,14 @@ In the app: enter the pump's IP address (or click the search button), click **Co
 | Version (bottom right) | Turns orange when a newer release exists; click it to get to Check for Updates |
 | ⚙ → Firmware | Copies a firmware file onto a USB drive and shows the pump's update steps |
 
-## Column runs (the Scheduler tab)
+## Column runs
 
 For a run of several packed columns fed by this pump, one channel each, for days or weeks, with
 an SPE cartridge (or a bottle) on each outlet that someone swaps on a schedule. All channels
 share one motor, so every swap pauses every column. To try it without a pump, type `sim` as the
 pump address.
 
-1. **Setup page.** Name the run and give it a **Run ID** (`C2612`: it starts every cartridge ID,
+1. **Setup.** Name the run and give it a **Run ID** (`C2612`: it starts every cartridge ID,
    `C2612-3-P05` = run C2612, column 3, fraction P05; a fraction that takes more than one
    cartridge adds A, B, C: `C2612-1-C02B`). **Load plan CSVs…** and pick either a plan with one
    row per cartridge, or the schedule CSVs and the swap list together:
@@ -166,13 +177,13 @@ pump address.
    split. The **staffed hours** keep those changes off the night where they can (a fraction may
    take up to two more cartridges for it; 0 to 24 turns this off). Set when to warn, and set up
    the **phone alerts** (below).
-2. **Calendar page.** Every visit, with the columns due and nights or weekends flagged. Move,
+2. **Calendar.** Every visit, with the columns due and nights or weekends flagged. Move,
    drop or add swaps here, before or during the run.
-3. **Start run…** (Run page) when the influent reaches the columns. Time zero can be set back up
+3. **Start run…** (Run) when the influent reaches the columns. Time zero can be set back up
    to a day, or ahead up to two hours: type the **inlet line volume** and time zero becomes now
    plus that volume divided by the flow. Type each outflow bottle's empty mass if you weighed it.
    Starting the run doesn't start or stop the pump. The pump must be in Continuous mode.
-4. **Swaps.** The orange bar above the tabs warns before a visit (15 min by default) and again
+4. **Swaps.** The orange bar along the top warns before a visit (15 min by default) and again
    when it's due, with a sound, the taskbar flashing and a Discord alert; it lists the cartridge
    IDs to put on. Pick your name, press **Start swap** (in remote mode the app pauses the pump;
    in local mode, pause it at the touchscreen), change the cartridges, press **Done**. If Done
@@ -180,20 +191,20 @@ pump address.
    the log and pings Discord. Then **weigh the outflow bottles** and type their masses in the bar
    (and the mass after emptying, if you emptied one): the log turns the mass gain into each
    cartridge's volume, corrected for the minutes the pump ran before the weighing.
-5. **Pause for…** (Run page) pauses the pump for something that isn't a swap (moving the inlet
+5. **Pause for…** (Run) pauses the pump for something that isn't a swap (moving the inlet
    lines to another container, tightening a fitting): logged, no alarm, **Resume** in the bar, and it
    resumes by itself after the same 5 min.
 6. **Stops that aren't swaps** (head opened, a fault, no answer, or the pump just stopped) put a
-   red message above the tabs with a sound every 15 s and a Discord alert, plus **Silence** and
+   red message along the top with a sound every 15 s and a Discord alert, plus **Silence** and
    **Resume pump**. An open head is never resumed by the app. In remote mode the app starts the
    pump again by itself after the link drops and comes back, or after the app restarts (a Setup
    option).
-7. **Log page.** One row per cartridge per column: its ID, fraction, start and end, minutes
+7. **Column log.** One row per cartridge per column: its ID, fraction, start and end, minutes
    paused, estimated volume, the outflow bottle's mass at both ends and the volume from it, the
    pump's volume counter at both ends, cumulative bed volumes, who put it on and took it off,
    and notes. Double-click a note or a bottle mass to type it.
 
-**Phone alerts** (Setup page) go to Discord, to ntfy, or both: swap due soon (priority 3 on
+**Phone alerts** (Setup) go to Discord, to ntfy, or both: swap due soon (priority 3 on
 ntfy), due (4), a reminder every 15 min while it isn't done (5), a stop that isn't a swap (5), Done
 not pressed, the alarm clearing, a column finishing, the run starting or ending, and at 07:00 a
 **summary of the day's visits** (2). The summary is also a sign of life: if it hasn't arrived by
@@ -217,7 +228,7 @@ schedules and a swap list) to load and follow with DI water; its README has the 
 Everything is saved in `Data/Column runs/<run name>/` in the data folder as it happens:
 `run.json` (the state), `events.jsonl` (every swap, stop and edit), `fraction_log.csv` and
 `calendar.csv`. The app can be closed or the computer restarted: the run carries on from the same
-record, and the Run page says how long nobody was watching. While a run is going, the app won't
+record, and Run says how long nobody was watching. While a run is going, the app won't
 change the mode, direction or flow unit, update itself or restart, and it asks before closing or
 disconnecting.
 
@@ -322,7 +333,8 @@ the latest status on its own 100 ms timer, so a busy window can't delay a stop.
 | `single_instance.py` | Only one copy at a time (shared with other lab apps) |
 | `diagnostics.py` | Open Log Folder and Copy Diagnostics (shared with other lab apps) |
 | `colrun.py` | Column runs: schedules, the visit plan, swaps, stops and the fraction log (no Qt) |
-| `scheduler_tab.py` | The Scheduler tab and the swap bar |
+| `scheduler_tab.py` | The column run's sections (Run, Setup, Calendar, Column log) and the swap bar |
+| `rail.py` | The sections down the left of the window |
 | `simpump.py` | The pretend pump that the address `sim` connects to |
 | `discord_notify.py` | Column-run alerts to a Discord webhook (from the Jebao app, on `urllib`) |
 | `examples/dry-run-1h/` | A one-hour, four-column dry run to load and follow |

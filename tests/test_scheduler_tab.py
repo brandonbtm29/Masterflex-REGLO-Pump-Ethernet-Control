@@ -63,10 +63,23 @@ def run_bit(window):
     return proto.get_bit(window.output_data, proto.RUN)
 
 
-def test_two_tabs_and_a_hidden_swap_bar(window):
-    tabs = [window.tabs.tabText(i) for i in range(window.tabs.count())]
-    assert tabs == ["Pump", "Scheduler"]
+def test_the_rail_opens_the_pump_and_column_run_sections(window):
+    import rail
+
+    assert list(window.rail.buttons) == rail.SECTION_KEYS
+    assert window.open_section_key == "connect" and window.panel_title.text() == "Connection"
     assert window.scheduler.bar.isHidden()
+    window.rail.buttons["setup"].click()
+    assert window.open_section_key == "setup" and window.scheduler.pages.currentIndex() == 1
+    assert window.section_stack.currentWidget() is window.scheduler
+    assert window.rail.buttons["setup"].isChecked() and not window.rail.buttons["connect"].isChecked()
+    window.rail.buttons["setup"].click()  # the open one again closes the panel
+    assert window.open_section_key is None and window.panel.isHidden()
+    window.scheduler.show_page(2)  # the Scheduler showing a page from code opens its section
+    assert window.open_section_key == "calendar" and not window.panel.isHidden()
+    window.rail.buttons["runlog"].click()
+    assert window.section_stack.currentWidget() is window._section_pages["runlog"]
+    assert window.run_table.isVisibleTo(window._section_pages["runlog"])
 
 
 def test_set_up_shows_the_calendar(sched):

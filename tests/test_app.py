@@ -770,13 +770,19 @@ def test_window_works_at_its_minimum_size(window, qapp, pump_gui):
     window.resize(window.minimumSize())
     window.show()
     qapp.processEvents()
-    left, right = window.main_splitter.widget(0), window.main_splitter.widget(1)
-    assert left.geometry().right() < right.geometry().left()  # side by side, not overlapping
-    assert right.width() >= pump_gui.RIGHT_PANEL_MIN
-    assert window.tiles.columns == 2  # narrow: two tiles across
+    for key in ("params", "setup"):  # a pump section, and a column run section (wide by default)
+        window.open_section(key)
+        qapp.processEvents()
+        panel, main = window.panel, window.main_view
+        assert window.rail.geometry().right() <= window.body_splitter.geometry().left()
+        assert panel.geometry().right() < main.geometry().left()  # side by side, not overlapping
+        assert main.width() >= pump_gui.RIGHT_PANEL_MIN
+    window.open_section(None)
+    qapp.processEvents()
+    assert window.panel.isHidden() and window.tiles.columns >= 2
 
 
-def test_divider_positions_are_remembered(pump_gui, qapp, tmp_path):
+def test_the_open_section_and_panel_width_are_remembered(pump_gui, qapp, tmp_path):
     import json
 
     from PyQt6.QtCore import QRect
@@ -784,26 +790,28 @@ def test_divider_positions_are_remembered(pump_gui, qapp, tmp_path):
     state = tmp_path / "window_state.json"
     first = pump_gui.MasterflexPumpGUI()
     first.layout_file = str(state)
-    width = first.minimumWidth() + 100  # fonts differ between systems, so measure
-    target = first._left_scroll.minimumWidth() + 30
+    width = first.minimumWidth() + 300  # fonts differ between systems, so measure
     first.setGeometry(QRect(0, 40, width, 650))
     first.show()
     qapp.processEvents()
-    first.main_splitter.setSizes([target, width - target])
+    first.open_section("calendar")
+    qapp.processEvents()
+    total = sum(first.body_splitter.sizes())
+    target = first.panel.minimumWidth() + 40
+    first.body_splitter.setSizes([target, total - target])
+    first.body_splitter.splitterMoved.emit(target, 1)
     qapp.processEvents()
     first.timer.stop()
     first.close()
-    saved = json.loads(state.read_text(encoding="utf-8"))["splitters"]
-    assert set(saved) == {"main", "logs"}
+    saved = json.loads(state.read_text(encoding="utf-8"))
+    assert saved["section"] == "calendar" and saved["panel_widths"]["column"] == target
 
     second = pump_gui.MasterflexPumpGUI()
     second.layout_file = str(state)
     try:
         assert second.restore_layout()
-        # The dividers are put back exactly as saved. (Their pixel sizes then depend on how
-        # big the screen lets the window be, which differs between systems.)
-        restored = bytes(second.main_splitter.saveState().toBase64()).decode("ascii")
-        assert restored == saved["main"]
+        assert second.open_section_key == "calendar" and second._panel_widths["column"] == target
+        assert second.scheduler.pages.currentIndex() == 2
     finally:
         second.layout_file = None
         second.timer.stop()
@@ -905,17 +913,17 @@ def test_history_is_a_table_and_unsaved_rows_are_marked(window, pump_gui):
 
 def test_auto_log_and_closed_sections_are_remembered(window, pump_gui):
     window.auto_log_cb.setChecked(True)
-    notes = next(
-        b for b in window.findChildren(pump_gui.CollapsibleBox) if b.title_text == "Experimental Notes"
+    tokens = next(
+        b for b in window.findChildren(pump_gui.CollapsibleBox) if b.title_text == "Metadata Tokens"
     )
-    notes.toggle_button.click()  # close it
-    assert "Experimental Notes" in window.config_data["collapsed_sections"]
+    tokens.toggle_button.click()  # close it
+    assert "Metadata Tokens" in window.config_data["collapsed_sections"]
     again = pump_gui.MasterflexPumpGUI()
     try:
         assert again.auto_log_cb.isChecked()
         boxes = {b.title_text: b for b in again.findChildren(pump_gui.CollapsibleBox)}
-        assert not boxes["Experimental Notes"].toggle_button.isChecked()
-        assert boxes["Connection"].toggle_button.isChecked()
+        assert not boxes["Metadata Tokens"].toggle_button.isChecked()
+        assert boxes["Connection"].plain and boxes["Connection"].content_area.isVisibleTo(boxes["Connection"])
     finally:
         again.timer.stop()
         again.close()
