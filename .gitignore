@@ -3,6 +3,11 @@ pump_config.json
 pump_config.json.*
 settings_location.json
 secrets.json
+# Remote access: the paired computers' token hashes and this computer's own tokens (per machine)
+paired_computers.json
+paired_computers.json.*
+remote_credentials.json
+remote_credentials.json.*
 .env
 CLAUDE.local.md
 .claude/settings.local.json

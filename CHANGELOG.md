@@ -7,6 +7,37 @@ the last, and changes that break existing settings or workflows bump the first.
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-13
+
+The remote release: watch and control the pump from your other computers, phone alerts through
+ntfy with a morning summary and a heartbeat, and the C2612 v15 plan loaded as it is.
+
+### Added
+- **Remote** (⚙ Settings → Remote, and **Remote…** in the Connection box): another computer's
+  copy of the app connects to the pump computer's app over Tailscale, shows its pump, alarms,
+  swap bar, columns, run events and event log, and (when that computer allows control) sends
+  Start, Stop, flow, direction, a swap's Start, Done and Cancel, Swap now, Pause for…, Resume
+  pump, Silence alarm and bottle masses. The pump's computer does each through its own buttons
+  and logs it with the other computer's name; it stays the only one talking to the pump. Off by
+  default; pairing with a 6-digit code; listens on the Tailscale address only. See SECURITY.md.
+- **ntfy phone alerts** beside Discord (Setup page): the same events with priorities (a swap not
+  done and a stop are the loudest), a run sheet link to open on tap, **Make a topic**, and alerts
+  kept while the network is down and sent late. **Send test alert** goes to both.
+- **Morning summary** at 07:00 (or when the app opens before 10:00): the day's visits, to ntfy
+  and Discord. If it hasn't arrived by 07:15, the app or the PC is down.
+- **Heartbeat**: the app pings a Healthchecks.io check every 5 minutes while it's open.
+- **Who is on duty**: alerts start with the name from `Settings/duty_rota.csv` (start, end, name).
+- **Plans with one row per cartridge** (`v15_cartridges.csv`): **Load plan CSVs…** gives each
+  column its schedule, the plan's cartridge IDs, and its back-ups in "Put on"; it says when a
+  planned cartridge takes more than the cartridge limit.
+
+### Changed
+- A fraction that takes one cartridge has no letter in its ID (`C2612-3-P05`, as on the v15
+  labels); fractions with more keep A, B, C.
+- The pump address box no longer shows a made-up address as its placeholder.
+- A warning from a remote command is sent back to the other computer instead of opening a box on
+  the pump's computer.
+
 ## [2.1.0] - 2026-12-09
 
 The plan-v6 release: the Scheduler follows the first run's plan files as they are now (three

@@ -54,6 +54,10 @@ any REGLO with Advanced Connectivity (models 78018-10, 78018-12, 78018-40 and si
   its own fraction schedule (from CSV). It plans every visit (cartridge changes included, kept
   to staffed hours), warns before each swap, pauses the pump for it, keeps a fraction log, and
   sounds an alarm for any stop that isn't a swap. See [Column runs](#column-runs-the-scheduler-tab).
+- **Remote**: watch the pump, its column run and its log from your other computers' copies of
+  the app over Tailscale, and control it if you allow that (Start, Stop, flow, direction, a
+  swap's Start and Done, pauses, bottle masses). The computer cabled to the pump stays the only
+  one talking to it. See [Watching and controlling from another computer](#watching-and-controlling-from-another-computer).
 - **Firmware helper**: copies a firmware file you downloaded onto a USB drive and shows the
   update steps for the pump.
 - **Knows when it's out of date**: the version is shown bottom right and turns orange when a
@@ -140,8 +144,14 @@ share one motor, so every swap pauses every column. To try it without a pump, ty
 pump address.
 
 1. **Setup page.** Name the run and give it a **Run ID** (`C2612`: it starts every cartridge ID,
-   `C2612-3-P05A` = run C2612, column 3, fraction P05, cartridge A). **Load plan CSVs…** and pick
-   the schedule CSVs and the swap list together:
+   `C2612-3-P05` = run C2612, column 3, fraction P05; a fraction that takes more than one
+   cartridge adds A, B, C: `C2612-1-C02B`). **Load plan CSVs…** and pick either a plan with one
+   row per cartridge, or the schedule CSVs and the swap list together:
+   - a **plan with one row per cartridge** (`v15_cartridges.csv`: `column`, `sample`,
+     `cartridge_id`, `on_h`, `off_h`, and optionally `mL`, `media`, `back_up`) gives each column
+     its schedule (picked for the column with that ID), the cartridges' own IDs, and the back-ups
+     that go on behind a cartridge (named in "Put on"). Its cartridge changes are all there is: the
+     SOP's rule adds none, and the app says so if a planned cartridge takes more than the limit;
    - a **schedule** has a row per fraction with its name and its start and end after time zero:
      `fraction,start_h,end_h` (or `start_min,end_min`, or one `Elapsed (h)` column like `12–24`),
      optionally `vol_mL` and `cartridges` (how many the fraction takes);
@@ -154,9 +164,8 @@ pump address.
    cartridges it needs (its `cartridges` count, or enough that none takes more than the
    **cartridge limit**, 1,000 mL by default) and each change goes at the swap time nearest the
    split. The **staffed hours** keep those changes off the night where they can (a fraction may
-   take up to two more cartridges for it; 0 to 24 turns this off). Set when to warn, and switch on
-   **Phone alerts (Discord)** with a channel's webhook URL (kept in `secrets.json`, never in the
-   repo) and **Send test alert**.
+   take up to two more cartridges for it; 0 to 24 turns this off). Set when to warn, and set up
+   the **phone alerts** (below).
 2. **Calendar page.** Every visit, with the columns due and nights or weekends flagged. Move,
    drop or add swaps here, before or during the run.
 3. **Start run…** (Run page) when the influent reaches the columns. Time zero can be set back up
@@ -184,6 +193,24 @@ pump address.
    pump's volume counter at both ends, cumulative bed volumes, who put it on and took it off,
    and notes. Double-click a note or a bottle mass to type it.
 
+**Phone alerts** (Setup page) go to Discord, to ntfy, or both: swap due soon (priority 3 on
+ntfy), due (4), a reminder every 15 min while it isn't done (5), a stop that isn't a swap (5), Done
+not pressed, the alarm clearing, a column finishing, the run starting or ending, and at 07:00 a
+**summary of the day's visits** (2). The summary is also a sign of life: if it hasn't arrived by
+07:15, the app or the lab PC is down.
+- **ntfy**: press **Make a topic** (a long random name: anyone who knows it can read the alerts),
+  then on each phone install the free ntfy app (App Store or Google Play), add that topic on
+  ntfy.sh and allow notifications. No account. Messages carry only times, column numbers and
+  cartridge IDs. A **run sheet link** opens when an alert is tapped. An alert that can't be sent
+  (network down) is kept and sent when the network is back, marked "Sent late".
+- **Discord**: a channel's webhook URL, and optionally who to ping.
+- **Heartbeat**: a [Healthchecks.io](https://healthchecks.io) check's ping URL. The app pings it
+  every 5 minutes while it's open; if the pings stop, Healthchecks.io alerts you by itself.
+- **Who is on duty**: if `Settings/duty_rota.csv` in the data folder has `start,end,name` rows
+  (`2026-12-16 08:00,2026-12-17 08:00,Sam`), each alert starts with the name of whoever is on.
+- The webhook, the topic and the ping URL are kept in `secrets.json`, never in the repo or the
+  logs. **Send test alert** sends to each one that's set up.
+
 To rehearse a run, `examples/dry-run-1h/` has a one-hour, four-column plan in minutes (three
 schedules and a swap list) to load and follow with DI water; its README has the steps.
 
@@ -197,6 +224,32 @@ disconnecting.
 Before the first long run, do the [bench test](docs/column-run-bench-test.md): it tells you
 whether to run the pump in local mode (the app watches) or remote mode (the app drives), and what
 the volume counter counts.
+
+## Watching and controlling from another computer
+
+The computer cabled to the pump runs the app as usual. Your other computers (a laptop at home,
+a desktop in the office) can connect to that app over [Tailscale](https://tailscale.com), see what its
+screen shows (the pump's readouts and alarms, the swap bar, the columns and the run's events,
+its event log) and, if you allow it, ask it to do things. That computer then does them through its
+own buttons and writes each one in its event log with the other computer's name, so nothing is
+ever sent to the pump from two places.
+
+1. **On the pump's computer**: ⚙ Settings → **Remote** → Access: **Other computers can watch**,
+   or **…watch and control**. It listens on its Tailscale address only (port 8651). Press **Pair
+   a computer…**: it shows a 6-digit code for 10 minutes. (On Windows, allow the app through the
+   firewall for Tailscale's addresses the first time.)
+2. **On the other computer**: open the app, press **Remote…** (Connection box), type the pump
+   computer's Tailscale name (`lab-pc`), press **Pair…** and type the code. Then
+   **Connect** shows the pump. Pairing is once per computer; **Unpair** on the pump's computer
+   takes it back.
+3. Controls: **Start**, **Stop**, **Set flow**, **Set direction** (refused while a run or the
+   pump is busy), and for a column run **Start swap**, **Done**, **Cancel**, **Swap now…**,
+   **Pause for…**, **Resume pump**, **Silence alarm** and the bottle masses. Each asks "Are you
+   sure?" first, and the answer from the pump's computer shows at the bottom of the window.
+
+The pump computer's status bar shows which computers are watching. Don't press **Connect** on
+the pump itself from a second computer: only one app may talk to the pump (see
+[Limitations](#limitations)). See [SECURITY.md](SECURITY.md) for how pairing and the tokens work.
 
 ## Where files go
 
@@ -245,6 +298,10 @@ The app writes `pump_config.json` itself; you don't need to edit it.
 | `check_updates_on_start` | Ask GitHub for a newer release at start-up and daily (default `true`) |
 | `monitor_order` | Order of the dashboard tiles (right-click a tile to move it) |
 | `metadata_tokens` | Metadata fields and their values, in order |
+| `remote_access` | `off` (default), `watch` or `control`: what paired computers may do (⚙ → Remote) |
+| `remote_port` | Port the pump's computer listens on, on its Tailscale address (default 8651) |
+| `remote_address` | The pump computer's Tailscale name, last typed in the Remote window |
+| `column_run_ntfy` | ntfy alerts: `enabled`, `click` (run sheet link), `events`, `heartbeat` |
 
 ## How it works
 
@@ -339,6 +396,12 @@ Three things about the REGLO make this different from talking to a PLC:
   reinstall them.
 - **Nothing happens when you open it?** It's probably already open: only one copy runs at a time,
   and opening it again brings that window forward (it may be minimized or on another desktop).
+- **One app per pump.** In remote mode the app re-sends the whole command block every 100 ms, so
+  a second app connected to the same pump (on another computer) would fight it and stop the
+  pump. To use the pump from another computer, use **Remote…** (that computer's app talks to the
+  pump's computer, not to the pump) or a remote desktop.
+- **Remote needs Tailscale** on both computers, and the pump computer's app open; an alert or a
+  command can't reach a computer that's off or asleep.
 - **USB is for firmware only.** The REGLO's USB port can't control the pump, and the older
   `masterflex-serial` library for L/S and I/P pumps doesn't work with this series.
 - **No security on the pump.** Anyone on the same network can control it. Keep it on a lab

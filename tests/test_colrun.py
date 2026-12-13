@@ -536,10 +536,15 @@ def test_a_stop_turned_into_a_hold():
 def test_cartridge_ids_follow_the_sop():
     run = new_run(run_id="C2612", limit_ml=250)
     run.begin(MONDAY, 0, who="BM")
-    assert run.log_rows(MONDAY + 60)[2]["Cartridge ID"] == "C2612-CR3-G01A"
+    # A fraction that takes one cartridge has no letter (as the v15 labels); with more, A, B...
+    assert run.log_rows(MONDAY + 60)[2]["Cartridge ID"] == "C2612-CR3-G01"
     assert colrun.cart_letter(1) == "A" and colrun.cart_letter(3) == "C"
     visit = run.next_visit()
-    assert run.put_on(visit.changes) == ["C2612-CR3-G02A", "C2612-CR4-G02A"]
+    assert run.put_on(visit.changes) == ["C2612-CR3-G02", "C2612-CR4-G02"]
+    c02 = next(
+        v for v in run.visits() if any(ch.kind == "fraction" and ch.column == "CR1" for ch in v.changes)
+    )
+    assert "C2612-CR1-C02A" in run.put_on(c02.changes)  # C02 takes two cartridges at 250 mL
     cartridge = next(v for v in run.visits() if colrun.visit_kind(v) == "Cartridges")
     ids = run.put_on(cartridge.changes)
     assert ids and all(i.endswith("B") for i in ids)
@@ -617,3 +622,49 @@ def test_three_cartridges_split_at_the_plans_points():
     by = {c.id: c for c in cols}
     texts = [colrun.change_text(c, by) for c in changes if c.column == "5" and c.kind == "cartridge"]
     assert texts == ["5 (test): X02A → X02B (cartridge change)", "5 (test): X02B → X02C (cartridge change)"]
+
+
+V15_CARTRIDGES = """column,media,sample,cartridge_id,on_h,off_h,on,off,hours,mL,back_up
+1,CCF400,C01,C2612-1-C01,0.0,18.0,Sun 13 Dec 16:00,Mon 14 Dec 10:00,18.0,432.0,False
+1,CCF400,C02,C2612-1-C02,18.0,42.0,Mon 14 Dec 10:00,Tue 15 Dec 10:00,24.0,576.0,False
+4,pass-through control,E01,C2612-4-E01,0.0,6.0,Sun 13 Dec 16:00,Sun 13 Dec 22:00,6.0,144.0,False
+4,pass-through control,E02,C2612-4-E02,6.0,30.0,Sun 13 Dec 22:00,Mon 14 Dec 22:00,24.0,576.0,False
+4,pass-through control,E02,C2612-4-E02X,6.0,30.0,Sun 13 Dec 22:00,Mon 14 Dec 22:00,24.0,576.0,True
+4,pass-through control,E03,C2612-4-E03,30.0,42.0,Mon 14 Dec 22:00,Tue 15 Dec 10:00,12.0,288.0,False
+"""
+
+
+def test_a_plan_with_one_row_per_cartridge():
+    assert colrun.is_cartridge_list(V15_CARTRIDGES)
+    assert not colrun.is_swap_list(V15_CARTRIDGES)
+    cols = colrun.parse_cartridge_list(V15_CARTRIDGES, "v15_cartridges")
+    assert sorted(cols) == ["1", "4"]
+    media, fr = cols["4"]
+    assert media == "pass-through control"
+    assert [(f.name, f.start_h, f.end_h, f.cartridges) for f in fr] == [
+        ("E01", 0.0, 6.0, 1),
+        ("E02", 6.0, 30.0, 1),
+        ("E03", 30.0, 42.0, 1),
+    ]
+    assert fr[1].ids == ["C2612-4-E02"] and fr[1].backups == ["C2612-4-E02X"] and fr[1].fixed
+    assert colrun.Fraction.from_list(fr[1].to_list()) == fr[1]
+    assert colrun.largest_cartridge_ml(fr, 0.4) == pytest.approx(576.0)
+    # Its cartridges are all there is: the SOP's rule adds none...
+    run = colrun.Run("C2612 v15", [colrun.Column("4", "control", 4, 0.4, 3.93, "", fr)], run_id="C2612")
+    run.limit_ml = 1000
+    run.begin(MONDAY, 0)
+    assert [v.time_h for v in run.visits()] == [6.0, 30.0, 42.0]
+    # ...and the labels and back-ups are the plan's.
+    assert run.log_rows(MONDAY + 60)[0]["Cartridge ID"] == "C2612-4-E01"
+    assert run.put_on(run.next_visit().changes) == ["C2612-4-E02", "C2612-4-E02X (back-up behind it)"]
+
+
+def test_a_cartridge_plan_with_two_cartridges_in_a_fraction():
+    text = V15_CARTRIDGES.replace(
+        "1,CCF400,C02,C2612-1-C02,18.0,42.0,Mon 14 Dec 10:00,Tue 15 Dec 10:00,24.0,576.0,False",
+        "1,CCF400,C02,C2612-1-C02A,18.0,30.0,,,12.0,288.0,False\n1,CCF400,C02,C2612-1-C02B,30.0,42.0,,,12.0,288.0,False",
+    )
+    fr = colrun.parse_cartridge_list(text)["1"][1]
+    assert fr[1].changes == [30.0] and fr[1].ids == ["C2612-1-C02A", "C2612-1-C02B"] and fr[1].csv_ml == 576.0
+    with pytest.raises(colrun.ScheduleError):
+        colrun.parse_cartridge_list(text.replace("18.0,30.0", "19.0,30.0"))  # a gap before C02

@@ -416,7 +416,7 @@ def test_bottle_masses_after_a_swap(sched):
     g01 = next(r for r in run.rows if r["column"] == "4")
     assert g01["bottle_end"] == 201.25 and run.open_row("4")["bottle_start"] == 150.0
     row = next(r for r in run.log_rows(tab.clock.t) if r["Column"] == "3" and r["Fraction"] == "G02")
-    assert row["Cartridge ID"] == "C2612-3-G02A" and row["Bottle start (g)"] == "200.50"
+    assert row["Cartridge ID"] == "C2612-3-G02" and row["Bottle start (g)"] == "200.50"
 
 
 def test_a_mass_typed_in_the_log(sched):
@@ -553,7 +553,7 @@ def test_the_test_alert(sched, discord):
 
     QApplication.processEvents()
     assert "Test alert" in discord.sent[-1]["content"]
-    assert "Sent" in tab.alert_status.text()
+    assert "Discord: sent" in tab.alert_status.text()
     tab.webhook_edit.setText("https://example.com/hook")
     tab._discord_changed()
     assert "a Discord webhook URL" in tab.alert_status.text()
@@ -712,8 +712,9 @@ def test_the_one_hour_dry_run(sched, discord):
     assert len(rows) == 6 + 6 + 5 + 5 + 2  # + C04b on the two carbons
     ids = [r["Cartridge ID"] for r in rows if r["Column"] == "1"]
     # The IDs are the labels': C04B went on at 45 min, before C04 was split into C04a and C04b.
-    assert ids == ["DRY1-1-C01A", "DRY1-1-C02A", "DRY1-1-C02B", "DRY1-1-C03A", "DRY1-1-C04A", "DRY1-1-C04B",
-                   "DRY1-1-C04bA"]  # fmt: skip
+    # A fraction with one cartridge has no letter.
+    assert ids == ["DRY1-1-C01", "DRY1-1-C02A", "DRY1-1-C02B", "DRY1-1-C03", "DRY1-1-C04A", "DRY1-1-C04B",
+                   "DRY1-1-C04b"]  # fmt: skip
     # Every cartridge's volume from its bottle is close to what the pump moved through it.
     for r in rows:
         assert r["Bottle volume (mL)"], r
@@ -739,3 +740,121 @@ def test_not_connected_is_an_alarm_only_after_a_moment(sched):
     tab.tick(T0 + 60 + colrun.STOP_ALARM_S)
     assert "isn't connected" in tab.alarm_text
     window.connected = True
+
+
+def test_loading_a_plan_with_one_row_per_cartridge(sched, tmp_path):
+    from test_colrun import V15_CARTRIDGES
+
+    window, _, tab = sched
+    path = tmp_path / "v15_cartridges.csv"
+    path.write_text(V15_CARTRIDGES, encoding="utf-8")
+    tab.run.limit_ml = 250.0  # below the plan's 576 mL cartridges: said, not silently re-split
+    warned = []
+    tab._warn = lambda title, text: warned.append(text)
+    loaded, problems = tab.load_plan_files([str(path)])
+    assert loaded == ["v15_cartridges (2 columns, 1 back-ups, picked for columns 1, 4)"]
+    by_id = tab.run.by_id()
+    assert by_id["1"].schedule == "v15_cartridges col 1" and by_id["4"].schedule == "v15_cartridges col 4"
+    assert [f.name for f in by_id["4"].fractions] == ["E01", "E02", "E03"]
+    assert any("576 mL" in p and "above the limit (250 mL)" in p for p in problems) and warned
+    # Columns named otherwise (CR1...) are matched by their pump channel.
+    for col in tab.run.columns:
+        col.id, col.schedule = "CR" + str(col.channel), ""
+    loaded, _ = tab.load_plan_files([str(path)])
+    assert loaded == ["v15_cartridges (2 columns, 1 back-ups, picked for columns CR1, CR4)"]
+    assert tab.run.by_id()["CR4"].schedule == "v15_cartridges col 4"
+
+
+NTFY_TOPIC = "masterflex-testtopic1234567890"
+
+
+@pytest.fixture
+def ntfy(sched):
+    """Catches what would go to ntfy."""
+    window, _, tab = sched
+    sent = []
+
+    def post(url, data):
+        sent.append(data)
+        return 200
+
+    tab.ntfy = scheduler_tab.ntfy_notify.Notifier(post=post)
+    window.secrets_data["ntfy_topic"] = NTFY_TOPIC
+    window.config_data["column_run_ntfy"] = {"enabled": True, "click": "https://www.notion.so/run-sheet"}
+    tab._fill_discord()
+    return sent
+
+
+def test_alerts_go_to_ntfy_with_their_priorities(sched, ntfy):
+    window, _, tab = sched
+    start(tab)
+    window.output_data[0] = 1
+    tab.tick(T0 + 3 * H - 14 * 60)  # soon
+    tab.clock.t = T0 + 3 * H + 1
+    tab.tick(tab.clock.t)  # due
+    tab.clock.t += scheduler_tab.DUE_REMIND_S + 1
+    tab.tick(tab.clock.t)  # still not done
+    tab.ntfy.wait_idle(5)
+    by_title = {d["title"]: d for d in ntfy}
+    soon = next(d for t, d in by_title.items() if t.startswith("Swap due at"))
+    due = next(d for t, d in by_title.items() if t.startswith("Swap due now"))
+    late = next(d for t, d in by_title.items() if t.startswith("Swap still not done"))
+    assert (soon["priority"], due["priority"], late["priority"]) == (3, 4, 5)
+    assert "Put on: " in due["message"] and due["click"] == "https://www.notion.so/run-sheet"
+    assert all(d["topic"] == NTFY_TOPIC for d in ntfy)
+    assert any(t.startswith("Column run started") for t in by_title)
+
+
+def test_the_test_alert_goes_to_both(sched, discord, ntfy, qapp):
+    _, _, tab = sched
+    assert tab.send_test_alert()
+    tab.notifier.wait_idle(5)
+    tab.ntfy.wait_idle(5)
+    qapp.processEvents()
+    assert ntfy[-1]["title"] == "Test alert from the Masterflex pump app" and ntfy[-1]["priority"] == 3
+    assert "Discord: sent" in tab.alert_status.text() and "ntfy: sent" in tab.alert_status.text()
+
+
+def test_a_short_topic_is_refused(sched, ntfy, monkeypatch):
+    window, _, tab = sched
+    tab.topic_edit.setText("easy-to-guess")
+    tab._discord_changed()
+    assert "20 to 64" in tab.alert_status.text()
+    asked = []
+    monkeypatch.setattr(window, "_confirm", lambda title, text: asked.append(title) or True)
+    tab.make_topic_btn.click()  # asks first, since phones are subscribed to the old one
+    assert asked == ["Make a new topic?"]
+    assert len(tab.topic_edit.text()) >= 30 and window.secrets_data["ntfy_topic"] == tab.topic_edit.text()
+    assert tab.alert_status.text() == ""
+
+
+def test_the_morning_summary_once_a_day(sched, ntfy):
+    window, _, tab = sched
+    start(tab)  # Monday 08:00: the summary goes out at once (07:00 to 10:00), for today
+    window.output_data[0] = 1
+    tab.tick(T0 + 60)
+    tab.tick(T0 + 120)
+    tab.ntfy.wait_idle(5)
+    summaries = [d for d in ntfy if d["priority"] == 2]
+    assert len(summaries) == 1
+    assert summaries[0]["title"].startswith("Mon 14 Dec: ") and "visits" in summaries[0]["title"]
+    assert "11:00 swap: " in summaries[0]["message"] and "No summary by 07:15" in summaries[0]["message"]
+    tab.tick(T0 + 4 * H)  # noon: not again
+    next_day = T0 + 23 * H  # Tuesday 07:00
+    tab.clock.t = next_day
+    tab.tick(next_day)
+    tab.ntfy.wait_idle(5)
+    summaries = [d for d in ntfy if d["priority"] == 2]
+    assert len(summaries) == 2 and summaries[1]["title"].startswith("Tue 15 Dec")
+
+
+def test_alerts_start_with_who_is_on_duty(sched, ntfy, tmp_path):
+    window, _, tab = sched
+    rota = tmp_path / "duty_rota.csv"
+    rota.write_text("start,end,name\n2026-12-14 00:00,2026-12-15 00:00,Sam\n", encoding="utf-8")
+    tab.rota = scheduler_tab.ntfy_notify.Rota(str(rota))
+    start(tab)
+    tab.clock.t = T0 + 3 * H + 1
+    tab.tick(tab.clock.t)
+    tab.ntfy.wait_idle(5)
+    assert any(d["title"].startswith("Sam: Swap due now") for d in ntfy)

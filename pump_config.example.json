@@ -15,6 +15,9 @@
   "use_icons": true,
   "check_updates_on_start": true,
   "monitor_order": ["flow", "vol", "calc_time", "rpm", "batch"],
+  "remote_access": "off",
+  "remote_port": 8651,
+  "remote_address": "",
   "metadata_tokens": {
     "Column Name": "",
     "Material": "",

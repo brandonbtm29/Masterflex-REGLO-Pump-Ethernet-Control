@@ -1,6 +1,6 @@
 """Masterflex REGLO pump controller: a PyQt6 GUI that drives the pump over EtherNet/IP."""
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 import os
 import sys
@@ -40,6 +40,8 @@ import crash_log
 import diagnostics
 import dispense
 import protocol as proto
+import remote_api
+import remote_ui
 import runlog
 import scheduler_tab
 import settings_location
@@ -505,6 +507,11 @@ class SettingsDialog(QDialog):
         app_layout.addStretch()
         self.tabview.addTab(app_tab, "App")
 
+        # Remote tab: other computers watching or controlling this pump over Tailscale (remote_ui.py)
+        if getattr(parent, "remote", None) is not None:
+            self.remote_box = remote_ui.RemoteSettingsBox(parent.remote, open_client=parent.cmd_open_remote)
+            self.tabview.addTab(self.remote_box, "Remote")
+
         # Firmware Tab
         fw_tab = QWidget()
         fw_layout = QVBoxLayout(fw_tab)
@@ -752,7 +759,15 @@ class MasterflexPumpGUI(QMainWindow):
         self.signals.update_check_signal.connect(self.on_update_check)
         self.signals.desktop_icon_signal.connect(self.on_desktop_icon)
 
+        # Who is on duty, for the alerts (written from the lab's roster; see ntfy_notify.Rota).
+        self.duty_rota_path = os.path.join(DATA_DIR, "Settings", "duty_rota.csv")
+        # Other computers watching or controlling this pump over Tailscale (Settings > Remote).
+        # Made before the window so it keeps the event log from the first line.
+        self.remote = remote_ui.RemoteHost(self, APP_DIR, __version__)
         self.setup_ui()
+        self.remote.watchers_changed.connect(self.remote_watchers_label.setText)
+        self._remote_window = None
+        QTimer.singleShot(0, self.remote.apply_settings)
 
         # Update timer for UI
         self.timer = QTimer()
@@ -893,7 +908,7 @@ class MasterflexPumpGUI(QMainWindow):
 
         conn_layout.addWidget(QLabel("Pump IP:"), 0, 0)
         self.ip_entry = QLineEdit()
-        self.ip_entry.setPlaceholderText("192.168.0.50")
+        self.ip_entry.setPlaceholderText("Pump's address: press Search Network")
         conn_layout.addWidget(self.ip_entry, 0, 1)
 
         self.discover_btn = QPushButton("Search Network")
@@ -903,7 +918,14 @@ class MasterflexPumpGUI(QMainWindow):
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.setStyleSheet(button_style(MASTERFLEX_ORANGE))
         self.connect_btn.clicked.connect(self.toggle_connection)
-        conn_layout.addWidget(self.connect_btn, 1, 0, 1, 3)
+        conn_layout.addWidget(self.connect_btn, 1, 0, 1, 2)
+        # Watch (and control) the pump of another computer's app over Tailscale (remote_ui.py).
+        self.remote_window_btn = QPushButton("Remote…")
+        self.remote_window_btn.setToolTip(
+            "Watch and control the pump that another computer's app is connected to (over Tailscale)"
+        )
+        self.remote_window_btn.clicked.connect(self.cmd_open_remote)
+        conn_layout.addWidget(self.remote_window_btn, 1, 2)
         conn_layout.setColumnStretch(1, 1)
 
         self.left_panel.addWidget(conn_group)
@@ -1193,6 +1215,12 @@ class MasterflexPumpGUI(QMainWindow):
             label.setContentsMargins(6, 0, 10, 0)
             status_bar.addWidget(label)
 
+        # Which paired computers are watching this pump right now (remote_ui.py).
+        self.remote_watchers_label = QLabel("")
+        self.remote_watchers_label.setStyleSheet("color: #4da3ff; font-weight: bold;")
+        self.remote_watchers_label.setToolTip("Paired computers watching this pump (Settings > Remote)")
+        status_bar.addPermanentWidget(self.remote_watchers_label)
+
         # Version, bottom right. Turns orange when GitHub has a newer release (see start_update_check).
         self.version_btn = QPushButton(f"v{__version__}")
         self.version_btn.setFlat(True)
@@ -1481,8 +1509,12 @@ class MasterflexPumpGUI(QMainWindow):
             if self.scheduler.active():
                 self.scheduler.run.touch(time.time())
                 self.scheduler._save()
-            self.scheduler.notifier.close(2.0)  # send what's queued (a run-ended alert) first
+            self.scheduler.close_alerts(2.0)  # send what's queued (a run-ended alert) first
         self._closing = True
+        if getattr(self, "remote", None) is not None:
+            self.remote.close()
+        if self._remote_window is not None:
+            self._remote_window.close()
         self.save_layout()
         self.save_all_settings()
         self.disconnect(reason="closed")
@@ -1503,6 +1535,19 @@ class MasterflexPumpGUI(QMainWindow):
                 if dialog.tabview.tabText(i) == tab:
                     dialog.tabview.setCurrentIndex(i)
         dialog.exec()
+
+    def cmd_open_remote(self):
+        """The Remote window: this app watching (and controlling) another computer's pump."""
+        if self._remote_window is None:
+            self._remote_window = remote_ui.RemoteWindow(
+                self.config_data,
+                remote_api.Credentials(os.path.join(APP_DIR, remote_api.CREDENTIALS_FILE)),
+                save_config=self.save_all_settings,
+            )
+            self._remote_window.setWindowIcon(self.windowIcon())
+        self._remote_window.show()
+        self._remote_window.raise_()
+        self._remote_window.activateWindow()
 
     # --- Version check and desktop icon (started by main(), both in the background) ------
 
@@ -1720,9 +1765,13 @@ class MasterflexPumpGUI(QMainWindow):
 
     def log_msg_ui(self, msg):
         self._log_line(html.escape(str(msg)))
+        if getattr(self, "remote", None) is not None:
+            self.remote.note_log(msg)
 
     def log_error_ui(self, msg):
         self._log_line(f"<span style='color:#ff6b6b;'>Error: {html.escape(str(msg))}</span>")
+        if getattr(self, "remote", None) is not None:
+            self.remote.note_log(msg, error=True)
 
     def log_msg(self, msg):
         self.signals.log_msg_signal.emit(msg)

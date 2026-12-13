@@ -109,9 +109,25 @@ class Fraction:
     csv_ml: float | None = None  # the volume the CSV planned, for the record
     cartridges: int | None = None  # how many cartridges the CSV planned for it
     changes: list = field(default_factory=list)  # cartridge changes the swap list put in it (hours)
+    # From a per-cartridge plan (parse_cartridge_list): each cartridge's label, the back-ups that
+    # go on behind the first one, and ``fixed`` = the plan's changes are all there is (none
+    # added by the SOP's rule; the limit's backstop still applies).
+    ids: list = field(default_factory=list)
+    backups: list = field(default_factory=list)
+    fixed: bool = False
 
     def to_list(self):
-        return [self.name, self.start_h, self.end_h, self.csv_ml, self.cartridges, list(self.changes)]
+        return [
+            self.name,
+            self.start_h,
+            self.end_h,
+            self.csv_ml,
+            self.cartridges,
+            list(self.changes),
+            list(self.ids),
+            list(self.backups),
+            self.fixed,
+        ]
 
     @classmethod
     def from_list(cls, item):
@@ -126,6 +142,9 @@ class Fraction:
             None if ml is None else float(ml),
             None if carts is None else int(carts),
             [float(h) for h in changes or []],
+            [str(x) for x in (item[6] if len(item) > 6 else None) or []],
+            [str(x) for x in (item[7] if len(item) > 7 else None) or []],
+            bool(item[8]) if len(item) > 8 else False,
         )
 
 
@@ -144,6 +163,15 @@ _CARTRIDGE_KEYS = {"cartridges", "cartridge", "ncartridges", "cartridgecount", "
 _SWAP_HOUR_KEYS = {"hour", "hours", "h", "timeh", "elapsedh"}
 _SWAP_MINUTE_KEYS = {"minute", "minutes", "min", "timemin", "elapsedmin"}
 _SWAP_ACTION_KEYS = {"actions", "action", "what", "swaps"}
+# A per-cartridge plan (v15_cartridges.csv, fraction_plan_cartridges.csv)
+_CART_COLUMN_KEYS = {"column", "col", "columnid"}
+_CART_ID_KEYS = {"cartridgeid", "cartid"}
+_CART_SAMPLE_KEYS = {"sample", "fraction", "fractionid"}
+_CART_ON_KEYS = {"onh", "starth", "onhour", "onhours"}
+_CART_OFF_KEYS = {"offh", "endh", "offhour", "offhours"}
+_CART_ML_KEYS = {"ml", "volumeml", "volml", "plannedml"}
+_CART_BACKUP_KEYS = {"backup", "isbackup", "backupcartridge"}
+_CART_MEDIA_KEYS = {"media", "material"}
 
 
 def _number(text):
@@ -263,6 +291,91 @@ def load_schedule(path):
     with open(path, encoding="utf-8-sig", newline="") as f:
         text = f.read()
     return parse_schedule(text, os.path.splitext(os.path.basename(path))[0])
+
+
+# --- A per-cartridge plan (v15_cartridges.csv) -------------------------------------------------
+
+
+def is_cartridge_list(text):
+    """True if ``text`` is a plan with one row per cartridge: a column, a cartridge ID and its on
+    and off times in hours."""
+    try:
+        header, _ = _csv_rows(text, "file")
+    except ScheduleError:
+        return False
+    find = _finder(header)
+    keys = (_CART_COLUMN_KEYS, _CART_ID_KEYS, _CART_ON_KEYS, _CART_OFF_KEYS, _CART_SAMPLE_KEYS)
+    return all(find(k) is not None for k in keys)
+
+
+def _truthy(text):
+    return str(text).strip().lower() in ("true", "yes", "y", "1", "x", "back-up", "backup")
+
+
+def parse_cartridge_list(text, name="cartridges"):
+    """``{column id: (material, [Fraction])}`` from a plan with one row per cartridge. A fraction
+    is the rows of one sample; its cartridges (not the back-ups) give its changes and IDs, its
+    back-ups are named in the Put on list with its first cartridge. Raises ScheduleError."""
+    header, body = _csv_rows(text, name)
+    find = _finder(header)
+    i_col, i_id, i_sample = find(_CART_COLUMN_KEYS), find(_CART_ID_KEYS), find(_CART_SAMPLE_KEYS)
+    i_on, i_off, i_ml = find(_CART_ON_KEYS), find(_CART_OFF_KEYS), find(_CART_ML_KEYS)
+    i_back, i_media = find(_CART_BACKUP_KEYS), find(_CART_MEDIA_KEYS)
+    if None in (i_col, i_id, i_sample, i_on, i_off):
+        raise ScheduleError(f"{name}: needs column, sample, cartridge_id, on_h and off_h columns.")
+    columns = {}
+    for line, row in enumerate(body, start=2):
+        row = row + [""] * (len(header) - len(row))
+        cid, sample, cart = row[i_col].strip(), row[i_sample].strip(), row[i_id].strip()
+        if not (cid and sample and cart):
+            continue
+        cid = re.sub(r"\.0+$", "", cid)  # "1.0" from a spreadsheet is column 1
+        try:
+            on, off = _number(row[i_on]), _number(row[i_off])
+            ml = _number(row[i_ml]) if i_ml is not None and row[i_ml].strip() else None
+        except ValueError:
+            raise ScheduleError(f"{name}, line {line} ({cart}): can't read the times.") from None
+        backup = i_back is not None and _truthy(row[i_back])
+        media = row[i_media].strip() if i_media is not None else ""
+        columns.setdefault(cid, {"media": media, "samples": {}})
+        columns[cid]["samples"].setdefault(sample, []).append((on, off, ml, cart, backup))
+    if not columns:
+        raise ScheduleError(f"{name} has no cartridges.")
+    out = {}
+    for cid, data in columns.items():
+        fractions = []
+        for sample, carts in sorted(data["samples"].items(), key=lambda kv: min(c[0] for c in kv[1])):
+            fronts = sorted((c for c in carts if not c[4]), key=lambda c: c[0])
+            backs = [c[3] for c in sorted(carts, key=lambda c: c[0]) if c[4]]
+            if not fronts:
+                raise ScheduleError(f"{name}: column {cid}, {sample} has only back-up cartridges.")
+            vols = [c[2] for c in fronts]
+            fractions.append(
+                Fraction(
+                    sample,
+                    min(c[0] for c in fronts),
+                    max(c[1] for c in fronts),
+                    sum(vols) if all(v is not None for v in vols) else None,
+                    len(fronts),
+                    [c[0] for c in fronts[1:]],
+                    [c[3] for c in fronts],
+                    backs,
+                    True,
+                )
+            )
+        check_fractions(fractions, f"{name} (column {cid})")
+        out[cid] = (data["media"], fractions)
+    return out
+
+
+def largest_cartridge_ml(fractions, flow_ml_min):
+    """The most any one planned cartridge of these fractions takes at this flow (mL)."""
+    most = 0.0
+    for f in fractions:
+        edges = [f.start_h, *sorted(f.changes), f.end_h]
+        for a, b in zip(edges, edges[1:], strict=False):
+            most = max(most, (b - a) * 60.0 * flow_ml_min)
+    return most
 
 
 # --- The swap list (fraction_plan_swaps.csv) -----------------------------------------------
@@ -572,7 +685,7 @@ def _planned_points(col, frac, limit_ml, cap, offsets, start, staffed):
     EXTRA_CARTRIDGES_FOR_DAYTIME more cartridges are tried, and the first count that keeps
     every change in them is used."""
     a, b = _minute(frac.start_h), _minute(frac.end_h)
-    if frac.changes:
+    if frac.changes or frac.fixed:
         return sorted({m for m in (_minute(h) for h in frac.changes) if a < m < b})
     n = max(_cartridges_needed(col, frac, limit_ml), int(frac.cartridges or 1))
     points = _split(n, a, b, cap, offsets, start, staffed)
@@ -958,7 +1071,7 @@ class Run:
                 "notes": "",
                 "paused_min": 0.0,
                 # the label's ID, fixed when it goes on (a later edit can rename the fraction)
-                "cart_id": self.cartridge_id(col.id, col.fractions[frac].name, cart),
+                "cart_id": self.cart_id(col, frac, cart),
                 "bottle_start": None,  # the outflow bottle's mass (g) when this cartridge went on
                 "bottle_start_t": None,  # when it was weighed (None: at the cartridge's start)
                 "bottle_end": None,
@@ -1297,10 +1410,33 @@ class Run:
 
     # -- cartridge IDs --
 
-    def cartridge_id(self, column_id, fraction, number):
-        """'C2612-3-P05A': run ID, column, fraction, cartridge letter (as the SOP labels them)."""
+    def cartridge_id(self, column_id, fraction, number, single=False):
+        """'C2612-3-P05B': run ID, column, fraction, cartridge letter (as the SOP labels them);
+        'C2612-3-P05' for a fraction that takes one cartridge (``single``)."""
         prefix = f"{self.run_id}-" if self.run_id else ""
-        return f"{prefix}{column_id}-{fraction}{cart_letter(number)}"
+        return f"{prefix}{column_id}-{fraction}{'' if single else cart_letter(number)}"
+
+    def planned_cartridges(self, col, frac):
+        """How many cartridges fraction ``frac`` of ``col`` takes, as planned now."""
+        f = col.fractions[frac]
+        cursors = self._cursors_h() if self.start else {}
+        cursors[col.id] = (frac, 1, f.start_h)
+        start = self.start or self.planned_start
+        for ch in plan_changes(self.columns, self.limit_ml, cursors, self.finished, start, self.staffed):
+            if ch.column == col.id and ch.fraction == frac:
+                return ch.cartridges
+            if ch.column == col.id and ch.fraction > frac:
+                break
+        return 1
+
+    def cart_id(self, col, frac, cart):
+        """The label of cartridge ``cart`` of fraction ``frac``: the plan's own when it names its
+        cartridges, else the SOP's (with no letter when the fraction takes just one)."""
+        f = col.fractions[frac]
+        if 1 <= cart <= len(f.ids):
+            return f.ids[cart - 1]
+        single = cart == 1 and not f.ids and self.planned_cartridges(col, frac) == 1
+        return self.cartridge_id(col.id, f.name, cart, single)
 
     def put_on(self, changes):
         """The IDs of the cartridges a swap puts on (one per column still going)."""
@@ -1318,7 +1454,9 @@ class Run:
             if any(ch.kind == "end" for ch in chs) or cur["frac"] + ends >= len(col.fractions):
                 continue
             frac, cart = (cur["frac"] + ends, 1) if ends else (cur["frac"], cur["cart"] + 1)
-            out.append(self.cartridge_id(col.id, col.fractions[frac].name, cart))
+            out.append(self.cart_id(col, frac, cart))
+            if cart == 1:
+                out.extend(f"{b} (back-up behind it)" for b in col.fractions[frac].backups)
         return out
 
     # -- edits (the plan from here on) --
