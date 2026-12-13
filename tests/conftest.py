@@ -39,9 +39,10 @@ def qapp(pump_gui):
 def window(pump_gui, qapp):
     # Start every window from default settings. Otherwise a pump address saved by an earlier
     # test makes the window auto-connect 2 s after it opens, in the middle of this test.
-    config = os.path.join(pump_gui.CONFIG_DIR, "pump_config.json")
-    if os.path.exists(config):
-        os.remove(config)
+    for name in ("pump_config.json", "secrets.json"):
+        path = os.path.join(pump_gui.CONFIG_DIR, name)
+        if os.path.exists(path):
+            os.remove(path)
     w = pump_gui.MasterflexPumpGUI()
 
     # A real yes/no box would wait forever in a headless test. Tests that expect a question

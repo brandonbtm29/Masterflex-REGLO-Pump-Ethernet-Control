@@ -139,29 +139,53 @@ an SPE cartridge (or a bottle) on each outlet that someone swaps on a schedule. 
 share one motor, so every swap pauses every column. To try it without a pump, type `sim` as the
 pump address.
 
-1. **Setup page.** Name the run. Load each schedule CSV (**Load schedule CSV…**): a row per
-   fraction with its name and its start and end in hours after time zero (`fraction,start_h,end_h`,
-   or one `Elapsed (h)` column like `12–24`; a volume column is kept for the record). Then give
-   each column its pump channel, material, flow (mL/min), bed volume (mL) and schedule. Set the
-   **cartridge limit** (a fraction that would put more than this through one cartridge gets
-   cartridge changes inside it), the **staffed hours** (the changes the app adds go no later
-   than their end, so nobody has to come at night; 0 to 24 turns this off) and when to warn.
+1. **Setup page.** Name the run and give it a **Run ID** (`C2612`: it starts every cartridge ID,
+   `C2612-3-P05A` = run C2612, column 3, fraction P05, cartridge A). **Load plan CSVs…** and pick
+   the schedule CSVs and the swap list together:
+   - a **schedule** has a row per fraction with its name and its start and end after time zero:
+     `fraction,start_h,end_h` (or `start_min,end_min`, or one `Elapsed (h)` column like `12–24`),
+     optionally `vol_mL` and `cartridges` (how many the fraction takes);
+   - the **swap list** (`fraction_plan_swaps.csv`: `hour` or `minute`, and `actions` like
+     `iPP P01->P02; both carbons C02A->C02B (cartridge change)`) gives the times of the cartridge
+     changes inside long fractions, and its swaps are checked against the schedules.
+
+   Then give each column its pump channel, material, flow (mL/min), bed volume (mL) and schedule.
+   Without a swap list, cartridge changes follow the SOP: a fraction is split evenly over the
+   cartridges it needs (its `cartridges` count, or enough that none takes more than the
+   **cartridge limit**, 1,000 mL by default) and each change goes at the swap time nearest the
+   split. The **staffed hours** keep those changes off the night where they can (a fraction may
+   take up to two more cartridges for it; 0 to 24 turns this off). Set when to warn, and switch on
+   **Phone alerts (Discord)** with a channel's webhook URL (kept in `secrets.json`, never in the
+   repo) and **Send test alert**.
 2. **Calendar page.** Every visit, with the columns due and nights or weekends flagged. Move,
    drop or add swaps here, before or during the run.
-3. **Start run…** (Run page) when the influent reaches the columns: time zero can be set back up
-   to a day. Starting the run doesn't start or stop the pump. The pump must be in Continuous mode.
-4. **Swaps.** The orange bar above the tabs warns 15 min before a visit and again when it's due,
-   with a sound and the taskbar flashing. Pick your name, press **Start swap** (in remote mode
-   the app pauses the pump; in local mode, pause it at the touchscreen), change the cartridges,
-   press **Done**. If Done isn't pressed within 5 min, the app runs the pump again by itself
-   (remote mode) and notes it in the log.
-5. **Stops that aren't swaps** (head opened, a fault, no answer, or the pump just stopped) put a
-   red message above the tabs with a sound every 15 s, plus **Silence** and **Resume pump**. An
-   open head is never resumed by the app. In remote mode the app starts the pump again by itself
-   after the link drops and comes back, or after the app restarts (a Setup option).
-6. **Log page.** One row per cartridge per column: fraction, cartridge, start and end, minutes
-   paused, estimated volume, the pump's volume counter at both ends, cumulative bed volumes, who
-   put it on and took it off, and notes (double-click to type).
+3. **Start run…** (Run page) when the influent reaches the columns. Time zero can be set back up
+   to a day, or ahead up to two hours: type the **inlet line volume** and time zero becomes now
+   plus that volume divided by the flow. Type each outflow bottle's empty mass if you weighed it.
+   Starting the run doesn't start or stop the pump. The pump must be in Continuous mode.
+4. **Swaps.** The orange bar above the tabs warns before a visit (15 min by default) and again
+   when it's due, with a sound, the taskbar flashing and a Discord alert; it lists the cartridge
+   IDs to put on. Pick your name, press **Start swap** (in remote mode the app pauses the pump;
+   in local mode, pause it at the touchscreen), change the cartridges, press **Done**. If Done
+   isn't pressed within 5 min, the app runs the pump again by itself (remote mode), notes it in
+   the log and pings Discord. Then **weigh the outflow bottles** and type their masses in the bar
+   (and the mass after emptying, if you emptied one): the log turns the mass gain into each
+   cartridge's volume, corrected for the minutes the pump ran before the weighing.
+5. **Pause for…** (Run page) pauses the pump for something that isn't a swap (moving the inlet
+   lines to another container, tightening a fitting): logged, no alarm, **Resume** in the bar, and it
+   resumes by itself after the same 5 min.
+6. **Stops that aren't swaps** (head opened, a fault, no answer, or the pump just stopped) put a
+   red message above the tabs with a sound every 15 s and a Discord alert, plus **Silence** and
+   **Resume pump**. An open head is never resumed by the app. In remote mode the app starts the
+   pump again by itself after the link drops and comes back, or after the app restarts (a Setup
+   option).
+7. **Log page.** One row per cartridge per column: its ID, fraction, start and end, minutes
+   paused, estimated volume, the outflow bottle's mass at both ends and the volume from it, the
+   pump's volume counter at both ends, cumulative bed volumes, who put it on and took it off,
+   and notes. Double-click a note or a bottle mass to type it.
+
+To rehearse a run, `examples/dry-run-1h/` has a one-hour, four-column plan in minutes (three
+schedules and a swap list) to load and follow with DI water; its README has the steps.
 
 Everything is saved in `Data/Column runs/<run name>/` in the data folder as it happens:
 `run.json` (the state), `events.jsonl` (every swap, stop and edit), `fraction_log.csv` and
@@ -243,6 +267,8 @@ the latest status on its own 100 ms timer, so a busy window can't delay a stop.
 | `colrun.py` | Column runs: schedules, the visit plan, swaps, stops and the fraction log (no Qt) |
 | `scheduler_tab.py` | The Scheduler tab and the swap bar |
 | `simpump.py` | The pretend pump that the address `sim` connects to |
+| `discord_notify.py` | Column-run alerts to a Discord webhook (from the Jebao app, on `urllib`) |
+| `examples/dry-run-1h/` | A one-hour, four-column dry run to load and follow |
 
 Three things about the REGLO make this different from talking to a PLC:
 

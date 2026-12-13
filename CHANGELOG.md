@@ -7,6 +7,40 @@ the last, and changes that break existing settings or workflows bump the first.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-09
+
+The plan-v6 release: the Scheduler follows the first run's plan files as they are now (three
+schedules and a swap list), and adds what the run's SOP asks of the app: the SOP's cartridge IDs,
+outflow bottle masses at every swap, pauses that aren't swaps, and phone alerts.
+
+### Added
+- **Load plan CSVs…** loads the schedule CSVs and the swap list (`fraction_plan_swaps.csv`)
+  together. The swap list's cartridge changes are used as they are, and its swaps are checked
+  against the schedules (a list from another run of `fraction_plan.py` is reported). Schedules
+  can give times in minutes (`start_min`, `end_min`) and a `cartridges` count per fraction.
+- **Cartridge IDs** as the SOP labels them (`C2612-3-P05A`) from a new **Run ID**, shown in the
+  swap bar ("Put on: …"), the calendar and the fraction log. A cartridge keeps the ID it went on
+  with if its fraction is renamed later.
+- **Outflow bottle masses** after each swap, typed in the swap bar (and the mass after emptying):
+  the fraction log gets each cartridge's volume from its bottle, corrected for the minutes the
+  pump ran between the cartridge's end and the weighing. Masses can also be typed in the log.
+- **Pause for…**: a planned pause that isn't a swap (tightening a fitting, clearing an air
+  bubble, moving the inlet lines to another container), logged, with no alarm, and resumed by itself after 5 min.
+- **Phone alerts (Discord)** on the Setup page: swap due soon, due, and a reminder every 15 min
+  while it isn't done; a stop that isn't a swap; Done not pressed; the alarm clearing; the run
+  starting, a column finishing and the run ending. Only the person or role you set is pinged.
+  The webhook URL is kept in `secrets.json`. **Send test alert** checks it.
+- **Time zero ahead**: up to two hours, from the inlet line's volume and the flow, as the SOP sets it.
+- `examples/dry-run-1h/`: a one-hour, four-column dry run (schedules and a swap list in minutes).
+
+### Changed
+- **Cartridge changes follow the SOP** when there's no swap list: the fraction is split evenly
+  over the cartridges it needs and each change goes at the swap time nearest the split, instead
+  of as late as possible. For the first run's plan this gives the plan's 31 pauses exactly. The
+  staffed hours keep changes off the night where a fraction can take up to two more cartridges.
+- The cartridge limit is 1,000 mL by default (the SOP's 1 L per cartridge), was 250 mL.
+- New set-ups number their columns 1 to 4, as the SOP does.
+
 ## [2.0.0] - 2026-12-08
 
 The column-run release: a Scheduler tab that plans and follows a run of several columns on one

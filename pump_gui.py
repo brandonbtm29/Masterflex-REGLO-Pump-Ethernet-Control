@@ -1,6 +1,6 @@
 """Masterflex REGLO pump controller: a PyQt6 GUI that drives the pump over EtherNet/IP."""
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 import os
 import sys
@@ -50,7 +50,7 @@ import updates
 
 APP_DIR = settings_location.app_folder(script_dir)
 CONFIG_DIR = settings_location.resolve(APP_DIR, DATA_DIR)
-SETTINGS_FILES = ["pump_config.json"]
+SETTINGS_FILES = ["pump_config.json", "secrets.json"]
 # Window size and position: this computer only, so it stays in the app folder (gitignored)
 # even when the settings above are in a synced folder.
 WINDOW_STATE_FILE = os.path.join(APP_DIR, "window_state.json")
@@ -737,6 +737,10 @@ class MasterflexPumpGUI(QMainWindow):
         self.config_data = {}
         self.hardware_max_rpm = 160.0
         self.load_settings()
+        # Secrets (the Discord webhook) live in their own file beside the settings: never
+        # committed (.gitignore), never logged.
+        self.secrets_file = os.path.join(CONFIG_DIR, "secrets.json")
+        self.secrets_data = self.load_secrets()
 
         self.signals = SignalManager()
         self.signals.log_msg_signal.connect(self.log_msg_ui)
@@ -785,6 +789,23 @@ class MasterflexPumpGUI(QMainWindow):
             self.hardware_max_rpm = float(self.config_data.get("max_rpm", 160.0))
         except (TypeError, ValueError):
             self.hardware_max_rpm = 160.0
+
+    def load_secrets(self):
+        try:
+            with open(self.secrets_file, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_secrets(self):
+        tmp = self.secrets_file + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.secrets_data, f, indent=1)
+            os.replace(tmp, self.secrets_file)
+        except OSError as e:
+            self.log_error(f"Couldn't save secrets.json: {e.strerror or type(e).__name__}.")
 
     def setup_ui(self):
         central_widget = QWidget()
@@ -1460,6 +1481,7 @@ class MasterflexPumpGUI(QMainWindow):
             if self.scheduler.active():
                 self.scheduler.run.touch(time.time())
                 self.scheduler._save()
+            self.scheduler.notifier.close(2.0)  # send what's queued (a run-ended alert) first
         self._closing = True
         self.save_layout()
         self.save_all_settings()

@@ -1,0 +1,5 @@
+fraction,start_min,end_min,vol_mL,cartridges
+S01,0,5,2,1
+S02,5,15,4,2
+S03,15,20,2,1
+S04,20,30,4,1

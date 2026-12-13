@@ -29,10 +29,10 @@ def fractions(table):
 
 def columns():
     return [
-        colrun.Column("CR1", "CCF400", 1, schedule="carbons", fractions=fractions(CARBONS)),
-        colrun.Column("CR2", "coated CCF400", 2, schedule="carbons", fractions=fractions(CARBONS)),
-        colrun.Column("CR3", "iPP", 3, schedule="gels", fractions=fractions(GELS)),
-        colrun.Column("CR4", "sPS", 4, schedule="gels", fractions=fractions(GELS)),
+        colrun.Column("CR1", "CCF400", 1, 0.25, schedule="carbons", fractions=fractions(CARBONS)),
+        colrun.Column("CR2", "coated CCF400", 2, 0.25, schedule="carbons", fractions=fractions(CARBONS)),
+        colrun.Column("CR3", "iPP", 3, 0.25, schedule="gels", fractions=fractions(GELS)),
+        colrun.Column("CR4", "sPS", 4, 0.25, schedule="gels", fractions=fractions(GELS)),
     ]
 
 
@@ -97,17 +97,17 @@ def test_bad_schedules_say_why(text, words):
 
 
 def test_no_cartridge_ever_takes_more_than_the_limit():
-    run = new_run()
-    changes = colrun.plan_changes(run.columns, run.limit_ml)
-    cap = 250 / 15  # hours a cartridge lasts at 0.25 mL/min
-    for col in run.columns:
-        times = sorted({0.0, *(c.time_h for c in changes if c.column == col.id)})
-        gaps = [b - a for a, b in zip(times, times[1:], strict=False)]
-        assert max(gaps) <= cap + 1e-6, col.id
-        assert times[-1] == col.end_h
+    for limit, staffed in ((250, None), (250, (8, 20)), (500, (8, 20)), (1000, None)):
+        changes = colrun.plan_changes(new_run().columns, limit, start=MONDAY, staffed=staffed)
+        cap = limit / 15  # hours a cartridge lasts at 0.25 mL/min
+        for col in new_run().columns:
+            times = sorted({0.0, *(c.time_h for c in changes if c.column == col.id)})
+            gaps = [b - a for a, b in zip(times, times[1:], strict=False)]
+            assert max(gaps) <= cap + 1e-6, (limit, staffed, col.id)
+            assert times[-1] == col.end_h
 
 
-def test_long_fractions_get_cartridge_changes():
+def test_long_fractions_get_as_few_cartridges_as_the_limit_allows():
     changes = colrun.plan_changes(new_run().columns, 250)
 
     def count(col, name):
@@ -120,42 +120,117 @@ def test_long_fractions_get_cartridge_changes():
     assert count("CR1", "C07") == 6  # 1,440 mL
 
 
-def test_cartridge_changes_share_visits():
-    visits = colrun.plan_visits(new_run().columns, 250)
-    at = {round(v.time_h, 4): v for v in visits}
-    # G11 (gels) and C05 (carbons) both start at 72 h; the first cartridge change in each falls
-    # due at 88 h 40 min, and all four columns change in the same visit.
-    v = at[round(72 + 250 / 15, 4)]
-    assert v.columns() == ["CR1", "CR2", "CR3", "CR4"]
-    assert {c.kind for c in v.changes} == {"cartridge"}
-    # Swaps at the same time are one visit.
-    assert at[72.0].columns() == ["CR1", "CR2", "CR3", "CR4"]
-    assert len(at[3.0].changes) == 2  # only the gels change at 3 h
+def plan_like():
+    """Swaps at 08:00 and 20:00 (14:00 too on day 0), like the first run's plan, and the
+    cartridges per fraction its CSV gives."""
+    gel = [(0, 6), (6, 12), (12, 24), (24, 36), (36, 132), (132, 228), (228, 336)]
+    carbon = [(0, 6), (6, 84), (84, 96), (96, 144), (144, 240), (240, 300)]
+    carts = {"S05": 2, "S06": 2, "S07": 2, "C02": 2, "C05": 1, "C06": 2}
+
+    def make(prefix, table):
+        out = []
+        for i, (a, b) in enumerate(table):
+            name = f"{prefix}{i + 1:02d}"
+            out.append(colrun.Fraction(name, float(a), float(b), None, carts.get(name, 1)))
+        return out
+
+    return [
+        colrun.Column("1", "CCF400", 1, 0.25, schedule="carbons", fractions=make("C", carbon)),
+        colrun.Column("4", "sPS gel", 4, 0.25, schedule="sPS", fractions=make("S", gel)),
+    ]
+
+
+def test_cartridge_changes_go_at_the_swap_time_nearest_an_even_split():
+    cols = plan_like()
+    changes = colrun.plan_changes(cols, 1000, start=MONDAY, staffed=(8, 20))
+    got = {(c.column, cols[0 if c.column == "1" else 1].fractions[c.fraction].name): c.time_h
+           for c in changes if c.kind == "cartridge"}  # fmt: skip
+    # C02 (6-84 h): the split is 45 h; the nearest swap time is 48 h (08:00). S07 (228-336 h):
+    # 282 h is as far from 276 h (20:00) as from 288 h (08:00): the earlier wins. S05 and S06:
+    # 84 h and 180 h are swap times already. C05 (144-240 h, 1,440 mL) needs two cartridges
+    # though its CSV says one: 192 h. C06 (240-300 h): 270 h is a swap time (14:00).
+    assert got == {
+        ("1", "C02"): 48, ("4", "S05"): 84, ("4", "S06"): 180, ("4", "S07"): 276,
+        ("1", "C05"): 192, ("1", "C06"): 270,
+    }  # fmt: skip
+    flags = {tuple(colrun.when_flags(MONDAY + h * H)) for h in got.values()}
+    assert not any("night" in f for f in flags)
+
+
+def test_a_swap_list_pins_the_cartridge_changes():
+    cols = plan_like()
+    schedules = {"fraction_plan_carbons": cols[0].fractions, "fraction_plan_sPS_gel": cols[1].fractions}
+    text = (
+        "hour,day,clock,actions\n"
+        "6.0,0.25,Mon 14:00,sPS S01->S02; both carbons C01->C02\n"
+        "60.0,2.5,Wed 20:00,both carbons C02A->C02B (cartridge change)\n"
+        "84.0,3.5,Thu 20:00,sPS S04A->S04B (cartridge change); both carbons C02->C03\n"
+        "90.0,3.75,Fri 02:00,sPS S04->S05\n"
+    )
+    assert colrun.is_swap_list(text) and not colrun.is_swap_list("fraction,start_h,end_h\nS01,0,6\n")
+    items = colrun.parse_swap_list(text, "fraction_plan_swaps")
+    count, problems = colrun.apply_swap_list(items, schedules)
+    assert count == 1  # C02A->C02B; S04 (24-36 h) has no 84 h in it
+    assert cols[0].fractions[1].changes == [60.0]
+    assert any("S04A" in p and "isn't inside" in p for p in problems)
+    assert any("S04 → S05" in p and "ends S04 at 36 h" in p for p in problems)
+    changes = colrun.plan_changes(cols, 1000, start=MONDAY, staffed=(8, 20))
+    c02 = [c.time_h for c in changes if c.column == "1" and c.fraction == 1 and c.kind == "cartridge"]
+    assert c02 == [60.0]  # the list's time, not the rule's 48 h
+    # A new list replaces the old one's changes.
+    colrun.apply_swap_list(colrun.parse_swap_list("hour,actions\n6,both carbons C01->C02\n"), schedules)
+    assert cols[0].fractions[1].changes == []
+
+
+def test_a_swap_list_in_minutes_and_bad_lines():
+    items = colrun.parse_swap_list(
+        "minute,actions\n5,iPP P01->P02; carbons C01->C02\n10,x C02A->C02B (cartridge change)\n"
+    )
+    assert [i.hours for i in items] == [5 / 60, 10 / 60]
+    assert items[1].actions[0] == colrun.SwapAction("x", "C02A", "C02B", True)
+    with pytest.raises(colrun.ScheduleError, match="line 2"):
+        colrun.parse_swap_list("hour,actions\n6,just words\n")
+    with pytest.raises(colrun.ScheduleError, match="hour"):
+        colrun.parse_swap_list("when,actions\n6,a P01->P02\n")
+
+
+def test_reads_cartridges_and_minutes():
+    text = "fraction,start_min,end_min,vol_mL,cartridges\nP01,0,5,1.25,1\nP02,5,20,3.75,2\n"
+    got = colrun.parse_schedule(text)
+    assert [(f.name, round(f.start_h * 60), round(f.end_h * 60), f.cartridges) for f in got] == [
+        ("P01", 0, 5, 1), ("P02", 5, 20, 2),
+    ]  # fmt: skip
 
 
 def test_visit_text_and_flags():
-    run = new_run(staffed=None)
+    run = new_run(staffed=None, limit_ml=250)
     visits = run.visits()
     cols = run.by_id()
     assert colrun.visit_text(visits[0], cols) == "CR3 (iPP): G01 \u2192 G02; CR4 (sPS): G01 \u2192 G02"
+    cartridge = next(v for v in visits if colrun.visit_kind(v) == "Cartridges")
+    assert "A \u2192 " in colrun.visit_text(cartridge, cols) and "(cartridge change)" in colrun.visit_text(
+        cartridge, cols
+    )
     cal = run.calendar_rows(planned_start=MONDAY)
-    first_night = next(r for r in cal if "night" in r["Flags"])
-    assert first_night["When"] == "2026-12-18 00:40:00"  # 88 h 40 min: a cartridge is full
+    assert any("night" in r["Flags"] for r in cal)  # 250 mL can't keep every change in the day
     assert any("weekend" in r["Flags"] for r in cal)
     last = cal[-1]
     assert last["Kind"] == "End" and last["Hours"] == "672"
+    end = run.by_id()["CR3"]
+    assert "G16 ends: last cartridge off" in colrun.change_text(
+        colrun.Change("CR3", "end", 336, 15, 1, 1), {"CR3": end}
+    )
 
 
-def test_cartridge_changes_move_into_staffed_hours():
-    run = new_run()  # staffed 08:00 to 20:00 by default
+def test_staffed_hours_keep_cartridge_changes_off_the_night():
+    run = new_run()  # 1,000 mL, staffed 08:00 to 20:00
     cal = run.calendar_rows(planned_start=MONDAY)
     assert not any("night" in r["Flags"] for r in cal)
-    # G11 would fill its first cartridge at Fri 00:40: the change moves to Thu 20:00 instead.
-    assert any(r["When"] == "2026-12-17 20:00:00" and r["Kind"] == "Cartridges" for r in cal)
-    changes = colrun.plan_changes(run.columns, 250, start=MONDAY, staffed=(8, 20))
-    for col in run.columns:
-        times = sorted({0.0, *(c.time_h for c in changes if c.column == col.id)})
-        assert max(b - a for a, b in zip(times, times[1:], strict=False)) <= 250 / 15 + 1e-6
+    # At 500 mL some fractions take one more cartridge than the limit needs, to stay in the day.
+    plain = colrun.plan_changes(run.columns, 500, start=MONDAY, staffed=None)
+    staffed = colrun.plan_changes(run.columns, 500, start=MONDAY, staffed=(8, 20))
+    assert not any("night" in colrun.when_flags(MONDAY + c.time_h * H) for c in staffed)
+    assert len(staffed) >= len(plain)
 
 
 def test_staffed_minute():
@@ -324,7 +399,7 @@ def swap_through(run, until_h, step_counter=0.0):
 
 
 def test_gel_columns_finish_and_then_the_run_ends():
-    run = started(staffed=None)
+    run = started(staffed=None, limit_ml=250)
     swap_through(run, 336)
     assert set(run.finished) == {"CR3", "CR4"} and run.status == "running"
     assert run.open_row("CR3") is None and run.open_row("CR1")["fraction"] == "C09"
@@ -424,4 +499,121 @@ def test_formats():
     assert colrun.fmt_duration(3 * 86400 + 2 * 3600) == "3 d 2 h"
     assert colrun.fmt_duration(3720) == "1 h 2 min"
     assert colrun.safe_name('a/b:c*"d') == "a b c d"
-    assert math.isclose(colrun.Column("x").cartridge_hours(250), 250 / 15)
+    assert math.isclose(colrun.Column("x").cartridge_hours(250), 250 / (colrun.DEFAULT_FLOW * 60))
+
+
+# --- 2.1: holds, bottles, IDs, time zero ahead -------------------------------------------------
+
+
+def test_a_hold_is_a_planned_pause_with_no_alarm():
+    run = started()
+    t = MONDAY + H
+    run.begin_hold(t, "BM", "move the inlet lines to jug B")
+    pump(run, t + 2, counter=15.0, running=False)
+    assert run.alarm(t + 120) == "" and run.problem() is None
+    assert run.pauses[-1]["reason"] == "hold" and run.pauses[-1]["detail"] == "move the inlet lines to jug B"
+    with pytest.raises(ValueError, match="paused for"):
+        run.begin_swap(t + 60, 15.0)
+    assert not run.hold_overrun(t + 299) and run.hold_overrun(t + 300)
+    assert "still paused" in run.alarm(t + 300)
+    run.end_hold(t + 300, auto=True)
+    pump(run, t + 301, counter=15.0)
+    assert run.hold is None and run.pauses[-1]["end"] == t + 301
+    assert any("over after 5 min (the pump resumed by itself)" in e for _, e in run.events)
+    # The pause counts against the cartridges on at the time.
+    row = next(r for r in run.log_rows(now=t + 600) if r["Column"] == "CR1")
+    assert row["Paused (min)"] == "5.0"
+
+
+def test_a_stop_turned_into_a_hold():
+    run = started()
+    t = MONDAY + H
+    pump(run, t, running=False)
+    run.begin_hold(t + 10, "BM", "tighten a fitting")
+    assert run.pauses[-1]["reason"] == "hold" and run.alarm(t + 60) == ""
+
+
+def test_cartridge_ids_follow_the_sop():
+    run = new_run(run_id="C2612", limit_ml=250)
+    run.begin(MONDAY, 0, who="BM")
+    assert run.log_rows(MONDAY + 60)[2]["Cartridge ID"] == "C2612-CR3-G01A"
+    assert colrun.cart_letter(1) == "A" and colrun.cart_letter(3) == "C"
+    visit = run.next_visit()
+    assert run.put_on(visit.changes) == ["C2612-CR3-G02A", "C2612-CR4-G02A"]
+    cartridge = next(v for v in run.visits() if colrun.visit_kind(v) == "Cartridges")
+    ids = run.put_on(cartridge.changes)
+    assert ids and all(i.endswith("B") for i in ids)
+
+
+def test_bottle_masses_give_each_cartridge_its_volume():
+    run = colrun.Run("r", columns()[2:3], run_id="R1")  # CR3 only: G01 0-3 h, G02 3-6 h
+    run.begin(MONDAY, 0, bottles={"CR3": 150.0})
+    t = MONDAY + 3 * H
+    pump(run, t - 1, counter=45)
+    run.begin_swap(t, 45)
+    pump(run, t + 1, counter=45, running=False)
+    run.finish_swap(t + 121, 45)
+    pump(run, t + 122, counter=45)
+    assert run.weigh == {"t": t + 121, "columns": ["CR3"]}
+    # Weighed 4 min after Done, then emptied: 1 mL of G02 went in first.
+    run.record_bottles(t + 122 + 240, {"CR3": (150.0 + 45.91 + 1.0 * 0.998, 151.0)})
+    assert run.weigh is None
+    g01, g02 = run.log_rows(now=t + 3600)[:2]
+    assert g01["Bottle start (g)"] == "150.00" and g01["Bottle volume (mL)"] == "46.00"
+    assert g02["Bottle start (g)"] == "151.00"
+    run.record_bottles(MONDAY + 6 * H, {"CR3": (151.0 + 44.91, None)})  # pump ran 3 h for G02
+    assert run.log_rows()[1]["Bottle end (g)"] == ""  # G02 still on: its end comes at the next swap
+    run.skip_bottles(MONDAY + 6 * H)
+    assert any("Outflow bottles: CR3" in e for _, e in run.events)
+
+
+def test_time_zero_a_little_ahead():
+    run = new_run()
+    run.begin(MONDAY - 600, 5.0, who="BM", t0=MONDAY)  # inlet lines moved 10 min before t0
+    assert run.start == MONDAY and "in 10 min" in run.events[-1][1]
+    rows = run.log_rows(now=MONDAY - 300)
+    assert rows[0]["Pump ran (min)"] == "0.0" and rows[0]["Est. volume (mL)"] == "0.0"
+    assert run.visit_due(MONDAY - 300)[2] == "upcoming"
+
+
+def test_edits_keep_the_swap_lists_changes_in_their_fractions():
+    cols = plan_like()
+    cols[0].fractions[1].changes = [48.0]  # C02 6-84 h
+    run = colrun.Run("r", cols)
+    run.split(None, "1", 30)
+    assert [f.changes for f in cols[0].fractions[1:3]] == [[], [48.0]]
+    run.merge(None, "1", 1)
+    assert cols[0].fractions[1].changes == [48.0]
+    run.move_boundary(None, ["1"], 84, 40)
+    # C02 now ends at 40 h: its change at 48 h is dropped, not handed to C03.
+    assert cols[0].fractions[1].changes == [] and cols[0].fractions[2].changes == []
+
+
+def test_round_trip_keeps_the_new_fields(tmp_path):
+    run = new_run(run_id="C2612")
+    run.begin(MONDAY, 0, bottles={"CR1": 12.5})
+    run.begin_hold(MONDAY + 60, "BM", "jug B")
+    run.columns[0].fractions[1].changes = [12.0]
+    run.columns[0].fractions[1].cartridges = 2
+    run.save(str(tmp_path))
+    back = colrun.Run.load(str(tmp_path))
+    assert back.run_id == "C2612" and back.hold["reason"] == "jug B"
+    assert back.columns[0].fractions[1].changes == [12.0] and back.columns[0].fractions[1].cartridges == 2
+    assert back.rows[0]["bottle_start"] == 12.5
+
+
+def test_three_cartridges_split_at_the_plans_points():
+    cols = plan_like()
+    third = [
+        colrun.Fraction("X00", 0.0, 24.0),
+        colrun.Fraction("X01", 24.0, 84.0),
+        colrun.Fraction("X02", 84.0, 168.0, None, 3),
+    ]
+    cols.append(colrun.Column("5", "test", 5, 0.25, fractions=third))
+    changes = colrun.plan_changes(cols, 1000, start=MONDAY, staffed=(8, 20))
+    # 84-168 h in three: 112 h and 140 h, each to the nearest swap time (108 h, 144 h), as the
+    # plan's fraction_plan.py places them.
+    assert [c.time_h for c in changes if c.column == "5" and c.kind == "cartridge"] == [108.0, 144.0]
+    by = {c.id: c for c in cols}
+    texts = [colrun.change_text(c, by) for c in changes if c.column == "5" and c.kind == "cartridge"]
+    assert texts == ["5 (test): X02A → X02B (cartridge change)", "5 (test): X02B → X02C (cartridge change)"]
