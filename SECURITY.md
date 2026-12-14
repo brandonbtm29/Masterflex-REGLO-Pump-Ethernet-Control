@@ -24,7 +24,7 @@ This is a desktop app for a lab bench. It listens on no ports unless you switch 
   them like lab notebook data. None of them are committed to this repository.
 
 - **Remote (off by default)** lets your other computers watch the pump, and control it if you
-  allow that, from their own copy of the app (`remote_api.py`, `remote_ui.py`).
+  allow that, from their own copy of the app (`remote_api.py`, `remote_ui.py`, `remote_view.py`).
   - **Where it listens:** only on the computer's Tailscale address (100.x.y.z), port 8651, and it
     refuses any connection that isn't from a Tailscale address or the computer itself. Never
     forward or expose that port to the internet. Traffic is plain HTTP inside the tailnet, which
@@ -39,8 +39,13 @@ This is a desktop app for a lab bench. It listens on no ports unless you switch 
   - **Watch or control:** with "watch" every command is refused (403). With "control" a paired
     computer can do what the listed buttons do on the pump's computer, nothing else: no settings,
     files, updates or code. Each command is checked (numbers, ranges, the run's state) and done
-    through the same methods as the buttons, and logged with the computer's name. Requests are
-    at most 64 KB and logged without the token.
+    through the same methods as the buttons, and logged with the computer's name. That includes
+    editing a running column run's swaps and fraction-log notes, and starting or ending a run; a
+    run's set-up can't be changed from another computer. Requests are at most 64 KB and logged
+    without the token. Text from the other computer is shown as plain text, never as markup.
+  - **What it sends:** the pump's readouts and parameters, the event log, the newest 200 rows of
+    the run history (with their metadata tokens and notes) and the column run, to paired computers
+    only.
 - **Phone alerts** send times, column numbers and cartridge IDs to Discord and ntfy. Anyone who
   knows an ntfy topic can read it, so the app makes long random topics. The webhook, topic and
   heartbeat URL live in `secrets.json` (gitignored) and are blanked from error messages.

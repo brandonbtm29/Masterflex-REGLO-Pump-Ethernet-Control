@@ -38,6 +38,7 @@ import platform
 import struct
 import sys
 import time
+import types
 from datetime import datetime, timedelta
 
 from PyQt6.QtCore import QDateTime, QObject, Qt, QTimer, pyqtSignal
@@ -308,6 +309,18 @@ class SwapBar(QFrame):
             emptied.clear()
 
 
+def _html_lines(text):
+    """Plain lines (column names come from a plan, or from another computer) as the bar's list."""
+    return "<br>• ".join(html.escape(line) for line in text.split("\n"))
+
+
+def _mirror_status(pump):
+    """Enough of the other computer's pump for the Start run question (None: not connected)."""
+    if not pump.get("connected") or not pump.get("link_ok"):
+        return None
+    return types.SimpleNamespace(moving=bool(pump.get("moving") or pump.get("running")))
+
+
 class StartRunDialog(QDialog):
     """Time zero (when influent reaches the beds: a little earlier, now, or up to two hours
     ahead), who started it, and the outflow bottles' masses at the start."""
@@ -474,6 +487,14 @@ class SchedulerTab(QWidget):
         self._due_alerted = 0.0
         self._bottles_for = None  # the swap whose bottles the bar's boxes are for
         self.remote_sink = None  # set while a remote command runs (remote_ui.RemoteHost)
+        # While the window shows another computer's pump (remote_view.py): its run is shown here
+        # (read-only: nothing is saved, alerted or sent to a pump from here) and the buttons send
+        # commands to that computer through ``mirror``.
+        self.mirror = None
+        self.mirror_name = ""
+        self._local_run = None
+        self._mirror_who = []
+        self._mirror_pump = {}
         self.page_hook = None  # the window's: told when a page is shown (its rail follows)
         self.notifier = discord_notify.Notifier()
         self.ntfy = ntfy_notify.Notifier()
@@ -947,9 +968,102 @@ class SchedulerTab(QWidget):
             and not getattr(self.run, "read_only", False)
         )
 
+    def _live(self):
+        """A run going here, or on the computer the window shows (its buttons then work)."""
+        return self.active() or (self.mirror is not None and self.run.status == "running")
+
+    def _send(self, command, args=None, sure=None, on_done=None):
+        """In the other computer's run: send ``command`` there (asking ``sure`` first)."""
+        self.mirror.send(command, args or {}, on_done=on_done, sure=sure)
+
+    # --- another computer's run (remote_view.py) ---------------------------------------------
+
+    def mirror_begin(self, sender, name):
+        """Show the run of the computer ``name``; commands go through ``sender.send``."""
+        if self.mirror is None:
+            self._local_run = self.run
+        self.mirror = sender
+        self.mirror_name = name
+        waiting = colrun.Run(f"Waiting for {name}…", [])
+        waiting.read_only = True
+        waiting.mirror_waiting = True
+        self.run = waiting
+        self._mirror_who = []
+        self._mirror_pump = {}
+        self._reset_shown()
+
+    def mirror_end(self):
+        if self.mirror is None:
+            return
+        self.mirror = None
+        self.mirror_name = ""
+        self.run = self._local_run
+        self._local_run = None
+        self._reset_shown()
+        self.host.refresh_alarm()
+
+    def _reset_shown(self):
+        self.alarm_text = ""
+        self._alarm_silenced = ""
+        self._alarm_alerted = ""
+        self._bar_state = None
+        self._bottles_for = None
+        self._events_key = None
+        self._log_fitted = None
+        self.bar.clear_bottles()
+        self._fill_setup()
+        self.refresh()
+        self._update_bar(self.clock())
+
+    def mirror_update(self, data, pump=None):
+        """The other computer's run, as remote_ui._run_state sends it."""
+        if self.mirror is None:
+            return
+        changed = bool(data.get("changed")) or getattr(self.run, "mirror_key", None) != data.get("key")
+        if changed:
+            try:
+                run = colrun.Run.from_dict(data["dict"])
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                self.host.log_error(f"Couldn't show {self.mirror_name}'s column run: {e}")
+                return
+            run.events = [(float(t), str(text)) for t, text in data.get("events") or []]
+            run.read_only = True
+            run.mirror_key = data.get("key")
+        else:
+            run = self.run
+        light = data.get("light") or {}
+        run.last_seen = light.get("last_seen")
+        run.last_counter = light.get("last_counter")
+        run.last_running = light.get("last_running")
+        problem = data.get("problem")
+        run._problem = tuple(problem) if isinstance(problem, (list, tuple)) and len(problem) == 2 else None
+        run._stopped_since = data.get("stopped_since")
+        self.run = run
+        self._mirror_who = [str(w) for w in data.get("who_items") or []]
+        self._mirror_pump = pump or {}
+        alarm = str(data.get("alarm") or "")
+        if alarm != self.alarm_text:
+            self._alarm_sounded = 0.0
+        self.alarm_text = alarm
+        self._alarm_silenced = alarm if data.get("silenced") else ""
+        if changed:
+            self._fill_setup()
+        self.refresh(light=not changed)
+        self._update_bar(self.clock())
+
+    def _mirror_tick(self, now):
+        alarm = self.alarm_text
+        if alarm and alarm != self._alarm_silenced and now - self._alarm_sounded >= ALARM_REPEAT_S:
+            self._alarm_sounded = now
+            play("alarm")
+            QApplication.alert(self.window(), 0)
+        self._update_bar(now)
+        if self.isVisible():
+            self.refresh(now, light=True)
+
     def _save(self, run=None):
         run = run or self.run
-        if getattr(run, "read_only", False):
+        if getattr(run, "read_only", False) or self.mirror is not None:
             return
         if run.status == "setup":
             self._config()["column_run_draft"] = run.to_dict()
@@ -1001,6 +1115,8 @@ class SchedulerTab(QWidget):
         return True
 
     def _who_items(self):
+        if self.mirror is not None:
+            return list(self._mirror_who)
         people = [p.strip() for p in (self._config().get("column_run_people") or "").split(",") if p.strip()]
         last = self._config().get("column_run_last_who", "")
         if last and last not in people:
@@ -1013,6 +1129,10 @@ class SchedulerTab(QWidget):
         """Start the run now (time zero ``t0``, by default now; ``bottles``: the outflow bottles'
         masses). Returns "" or why not."""
         run = self.run
+        if self.mirror is not None:
+            if run.status == "setup":
+                self._send("run.start", {"t0": t0, "who": who, "bottles": bottles})
+            return ""
         if run.status != "setup":
             return "A run is already going."
         problems = run.check()
@@ -1040,6 +1160,12 @@ class SchedulerTab(QWidget):
 
     def cmd_start_run(self):
         run = self.run
+        if run.status == "ended" and self.mirror is not None:
+            self._send(
+                "run.new_setup",
+                sure=("New run", f"Set up a new run on {self.mirror_name} with the same columns?"),
+            )
+            return
         if run.status == "ended":
             self.new_setup()
             self.show_page(1)
@@ -1052,6 +1178,8 @@ class SchedulerTab(QWidget):
             return
         now = self.clock()
         st = self.status()
+        if self.mirror is not None:
+            st = _mirror_status(self._mirror_pump)
         lines = [
             f"Start “{run.name}” with {len(run.columns)} column(s): "
             + ", ".join(f"{c.label()} on channel {c.channel}" for c in run.columns)
@@ -1085,6 +1213,9 @@ class SchedulerTab(QWidget):
         run = self.run
         if run.status != "running":
             return
+        if self.mirror is not None:
+            self._send("run.end")
+            return
         run.end(self.clock(), self._counter())
         if stop_pump:
             self._set_run_bit(False)
@@ -1097,7 +1228,7 @@ class SchedulerTab(QWidget):
         self.refresh()
 
     def cmd_end_run(self):
-        if not self.active():
+        if not self._live():
             return
         if not self.host._confirm(
             "End the column run?",
@@ -1130,10 +1261,15 @@ class SchedulerTab(QWidget):
 
     def start_swap(self, who=None):
         run = self.run
-        if not self.active() or run.swap or run.hold:
+        if not self._live() or run.swap or run.hold:
             return
         now = self.clock()
         who = (self.bar.who.currentText() if who is None else who).strip()
+        if self.mirror is not None:
+            self._send(
+                "run.start_swap", {"who": who}, sure=("Start the swap?", self._sure_text("Start the swap"))
+            )
+            return
         st = self.status()
         if run.weigh:
             run.skip_bottles(now)  # the next swap started before the last one's bottles were in
@@ -1157,7 +1293,10 @@ class SchedulerTab(QWidget):
 
     def done_swap(self, auto=False):
         run = self.run
-        if not self.active() or not run.swap:
+        if not self._live() or not run.swap:
+            return
+        if self.mirror is not None:
+            self._send("run.done", sure=("Swap done?", self._sure_text("Swap done: run the pump again")))
             return
         now = self.clock()
         st = self.status()
@@ -1199,7 +1338,10 @@ class SchedulerTab(QWidget):
 
     def cancel_swap(self):
         run = self.run
-        if not self.active() or not run.swap:
+        if not self._live() or not run.swap:
+            return
+        if self.mirror is not None:
+            self._send("run.cancel_swap", sure=("Cancel the swap?", self._sure_text("Cancel the swap")))
             return
         app_paused = run.swap.get("app_paused")
         run.cancel_swap(self.clock())
@@ -1211,7 +1353,7 @@ class SchedulerTab(QWidget):
         self.refresh()
 
     def cmd_swap_now(self):
-        visit = self.run.next_visit() if self.active() else None
+        visit = self.run.next_visit() if self._live() else None
         if visit is None or self.run.swap:
             return
         text = colrun.visit_text(visit, self.run.by_id(), sep="\n")
@@ -1224,6 +1366,9 @@ class SchedulerTab(QWidget):
         self.start_swap()
 
     def cmd_resume_pump(self):
+        if self.mirror is not None:
+            self._send("run.resume_pump", sure=("Resume the pump?", self._sure_text("Run the pump again")))
+            return
         st = self.status()
         if st is None:
             self._warn("Resume pump", "The pump isn't answering.")
@@ -1238,7 +1383,7 @@ class SchedulerTab(QWidget):
         self.host.log_msg("Column run: pump resumed.")
 
     def cmd_hold(self):
-        if not self.active() or self.run.swap or self.run.hold:
+        if not self._live() or self.run.swap or self.run.hold:
             return
         dialog = HoldDialog(self, self._who_items(), self.run.resume_min)
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -1248,7 +1393,10 @@ class SchedulerTab(QWidget):
     def start_hold(self, reason, who=""):
         """Pause the pump for something that isn't a swap (the app pauses it in remote mode)."""
         run = self.run
-        if not self.active() or run.swap or run.hold:
+        if not self._live() or run.swap or run.hold:
+            return
+        if self.mirror is not None:
+            self._send("run.hold", {"reason": reason, "who": who.strip()})
             return
         now = self.clock()
         st = self.status()
@@ -1272,7 +1420,12 @@ class SchedulerTab(QWidget):
 
     def end_hold(self, auto=False):
         run = self.run
-        if not self.active() or not run.hold:
+        if not self._live() or not run.hold:
+            return
+        if self.mirror is not None:
+            self._send(
+                "run.end_hold", sure=("End the pause?", self._sure_text("End the pause: run the pump again"))
+            )
             return
         now = self.clock()
         st = self.status()
@@ -1313,6 +1466,12 @@ class SchedulerTab(QWidget):
             if problem:
                 self._warn("Outflow bottles", problem)
                 return False
+        if self.mirror is not None:
+            sent = {cid: list(pair) for cid, pair in values.items()}
+            self._send(
+                "run.save_bottles", {"values": sent}, on_done=lambda ok: ok and self.bar.clear_bottles()
+            )
+            return True
         run.record_bottles(self.clock(), values)
         self.bar.clear_bottles()
         self._save()
@@ -1321,6 +1480,12 @@ class SchedulerTab(QWidget):
         return True
 
     def skip_bottles(self):
+        if self.run.weigh and self.mirror is not None:
+            self._send(
+                "run.skip_bottles",
+                sure=("Skip the bottle masses?", self._sure_text("Skip the bottle masses")),
+            )
+            return
         if self.run.weigh:
             self.run.skip_bottles(self.clock())
             self.bar.clear_bottles()
@@ -1329,8 +1494,16 @@ class SchedulerTab(QWidget):
             self.refresh()
 
     def silence(self):
+        if self.mirror is not None:
+            self._alarm_silenced = self.alarm_text  # quiet here at once; the other computer follows
+            self._send("alarm.silence")
+            self.refresh()
+            return
         self._alarm_silenced = self.alarm_text
         self.refresh()
+
+    def _sure_text(self, what):
+        return f"{what} on {self.mirror_name}?"
 
     # --- the clock ----------------------------------------------------------------------------
 
@@ -1339,6 +1512,9 @@ class SchedulerTab(QWidget):
         save, and refresh the bar and the pages."""
         now = self.clock() if now is None else now
         run = self.run
+        if self.mirror is not None:
+            self._mirror_tick(now)
+            return
         if not self.active():
             self._set_alarm("")
             self._update_bar(now)
@@ -1442,10 +1618,9 @@ class SchedulerTab(QWidget):
     def _update_bar(self, now):
         bar = self.bar
         run = self.run
-        weigh = (
-            run.weigh if run.weigh and run.weigh_bottles and not getattr(run, "read_only", False) else None
-        )
-        if not self.active() and not (weigh and run.status == "ended"):
+        ro = getattr(run, "read_only", False) and self.mirror is None
+        weigh = run.weigh if run.weigh and run.weigh_bottles and not ro else None
+        if not self._live() and not (weigh and run.status == "ended"):
             bar.hide()
             self._bar_state = None
             return
@@ -1461,7 +1636,7 @@ class SchedulerTab(QWidget):
         if run.swap:
             swap = run.swap
             changes = [colrun.Change(**c) for c in swap["changes"]]
-            text = colrun.visit_text(colrun.Visit(changes[0].time_h, changes), cols, sep="<br>• ")
+            text = _html_lines(colrun.visit_text(colrun.Visit(changes[0].time_h, changes), cols, sep="\n"))
             took = colrun.fmt_duration(now - swap["started"])
             if swap.get("app_paused"):
                 back = colrun.fmt_when(swap["started"] + run.resume_min * 60)
@@ -1493,9 +1668,9 @@ class SchedulerTab(QWidget):
             lines.append(f"<b>Pump paused</b> for {html.escape(hold['reason'])} ({took}). {how}")
             state = "hold"
         else:
-            visit, due, state = run.visit_due(now) if self.active() else (None, None, None)
+            visit, due, state = run.visit_due(now) if self._live() else (None, None, None)
             if state in ("soon", "due"):
-                text = colrun.visit_text(visit, cols, sep="<br>• ")
+                text = _html_lines(colrun.visit_text(visit, cols, sep="\n"))
                 if state == "due":
                     late = now - due
                     lateness = f", {colrun.fmt_duration(late)} late" if late >= 60 else ""
@@ -1536,16 +1711,17 @@ class SchedulerTab(QWidget):
                 play("warn")
                 QApplication.alert(self.window(), 0)
                 self._bar_sounded = now
-                self.host.log_msg(
-                    "Column run: " + ("a swap is due now." if state == "due" else "a swap is due soon.")
-                )
-                self._alert_visit(state, visit, due, now)
+                if self.mirror is None:
+                    self.host.log_msg(
+                        "Column run: " + ("a swap is due now." if state == "due" else "a swap is due soon.")
+                    )
+                    self._alert_visit(state, visit, due, now)
             self._bar_state = state
         elif state == "due" and now - self._bar_sounded >= OVERDUE_REPEAT_S:
             play("warn")
             QApplication.alert(self.window(), 0)
             self._bar_sounded = now
-        if state == "due" and now - self._due_alerted >= DUE_REMIND_S:
+        if state == "due" and now - self._due_alerted >= DUE_REMIND_S and self.mirror is None:
             self._alert_visit("late", visit, due, now)
 
     def _alert_visit(self, state, visit, due, now):
@@ -1653,7 +1829,13 @@ class SchedulerTab(QWidget):
         ):
             w.setEnabled(live)
         self.load_csv_btn.setEnabled(not getattr(run, "read_only", False))
-        if run.status == "running":
+        self.people_edit.setEnabled(self.mirror is None)
+        if self.mirror is not None:
+            self.setup_note.setText(
+                f"This is {html.escape(self.mirror_name)}'s column run: its set-up is changed on that "
+                "computer. Swaps can be moved, dropped and added on the Calendar page."
+            )
+        elif run.status == "running":
             self.setup_note.setText(
                 "The run is going: its columns and schedules are fixed. The limit, staffed hours and "
                 "warnings can "
@@ -1918,6 +2100,13 @@ class SchedulerTab(QWidget):
         cols = [ch.column for ch in visit.changes if ch.kind in ("fraction", "end")]
         new_h = (epoch - self._base()) / 3600.0
         old_h = next(ch.time_h for ch in visit.changes if ch.kind in ("fraction", "end"))
+        return self.move_hours(cols, old_h, new_h)
+
+    def move_hours(self, cols, old_h, new_h):
+        """Move the swap of columns ``cols`` at hour ``old_h`` of the run to hour ``new_h``."""
+        if self.mirror is not None:
+            self._send("run.move_swap", {"columns": list(cols), "old_h": old_h, "new_h": new_h})
+            return True
         try:
             self.run.move_boundary(self.clock(), cols, old_h, new_h)
         except colrun.EditError as e:
@@ -1943,13 +2132,23 @@ class SchedulerTab(QWidget):
         )
         if not self.host._confirm("Drop swap", f"Collect these fractions together?\n\n{text}"):
             return
+        self.drop_fractions([(c.column, c.fraction) for c in cols])
+
+    def drop_fractions(self, pairs):
+        """Merge fraction ``f`` of each ``(column, f)`` with the next one."""
+        if self.mirror is not None:
+            self._send("run.drop_swap", {"changes": [list(p) for p in pairs]})
+            return True
+        ok = True
         try:
-            for ch in sorted(cols, key=lambda c: c.column):
-                self.run.merge(self.clock(), ch.column, ch.fraction)
+            for column, fraction in sorted(pairs):
+                self.run.merge(self.clock(), column, fraction)
         except colrun.EditError as e:
             self._warn("Drop swap", str(e))
+            ok = False
         self._save()
         self.refresh()
+        return ok
 
     def cmd_add_swap(self):
         run = self.run
@@ -1966,14 +2165,20 @@ class SchedulerTab(QWidget):
         self.add_swap(dialog.epoch(), dialog.chosen())
 
     def add_swap(self, epoch, column_ids):
+        if self.mirror is not None:
+            self._send("run.add_swap", {"epoch": epoch, "columns": list(column_ids)})
+            return True
         hours = (epoch - self._base()) / 3600.0
+        ok = True
         try:
             for cid in column_ids:
                 self.run.split(self.clock(), cid, hours)
         except colrun.EditError as e:
             self._warn("Add swap", str(e))
+            ok = False
         self._save()
         self.refresh()
+        return ok
 
     def cmd_export_calendar(self):
         rows = self.run.calendar_rows(planned_start=self._base())
@@ -1997,10 +2202,20 @@ class SchedulerTab(QWidget):
         if key not in LOG_EDITABLE:
             return
         index = item.data(Qt.ItemDataRole.UserRole)
-        if index is None or not (0 <= index < len(self.run.rows)):
+        if index is None:
             return
+        self.edit_log(index, key, item.text().strip())
+
+    def edit_log(self, index, key, text):
+        """A note or bottle mass typed in the fraction log (row ``index`` of the run's rows)."""
+        if key not in LOG_EDITABLE:
+            return False
+        if self.mirror is not None:
+            self._send("run.log_edit", {"index": index, "key": key, "text": text})
+            return True
+        if not (0 <= index < len(self.run.rows)):
+            return False
         row = self.run.rows[index]
-        text = item.text().strip()
         if key == "Notes":
             row["notes"] = text
         else:
@@ -2009,12 +2224,13 @@ class SchedulerTab(QWidget):
                 row[field] = float(text.replace(",", ".")) if text else None
             except ValueError:
                 self._warn("Fraction log", f"{key}: that isn't a number.")
-                return
+                return False
             self.run.log(
                 self.clock(),
                 f"{key} of {row['column']} {row['fraction']} typed in the log: {text or 'cleared'}.",
             )
         self._save()
+        return True
 
     # --- Discord ------------------------------------------------------------------------------
 
@@ -2101,6 +2317,8 @@ class SchedulerTab(QWidget):
         """Send one alert to Discord and to ntfy, each if it's switched on for ``event`` (``test``:
         always, to whichever is set up). An alert starts with the name of whoever is on duty when
         the rota has one. ``on_done(channel, sent, problem)`` hears from each. True if any went."""
+        if self.mirror is not None and not test:
+            return False  # the computer that runs the column sends its alerts
         name = "" if test else self.rota.on_duty(self.clock())
         if name:
             title = f"{name}: {title}"
@@ -2246,8 +2464,8 @@ class SchedulerTab(QWidget):
 
     def _refresh_run_page(self, now):
         run = self.run
-        running = self.active()
-        self.start_run_btn.setVisible(run.status != "running")
+        running = self._live()
+        self.start_run_btn.setVisible(run.status != "running" and not getattr(run, "mirror_waiting", False))
         self.start_run_btn.setText("Start run…" if run.status == "setup" else "New run…")
         self.swap_now_btn.setEnabled(running and not run.swap and run.next_visit() is not None)
         self.end_run_btn.setEnabled(running)

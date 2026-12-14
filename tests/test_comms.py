@@ -147,9 +147,9 @@ def test_auto_connect_never_disconnects(pump_gui, qapp, monkeypatch):
         json.dump({"ip": "192.0.2.10"}, f)
     window = pump_gui.MasterflexPumpGUI()
     try:
-        assert window.connect in scheduled and window.toggle_connection not in scheduled
+        assert window._auto_connect in scheduled and window.toggle_connection not in scheduled
         window.connected = True  # e.g. you clicked Connect first
-        window.connect()  # the timer fires
+        window._auto_connect()  # the timer fires
         assert window.connected and not window._connecting
     finally:
         window.connected = False
@@ -189,16 +189,27 @@ def test_saved_unit_and_direction_are_sent_after_connecting(window, monkeypatch)
 
 
 def test_a_pump_running_at_connect_is_not_reversed_until_it_stops(window, monkeypatch):
-    pump = FakePump(fake_input(status=0b00000011))  # running from its touchscreen (local mode)
+    pump = FakePump(fake_input(status=0b10000011))  # running in remote mode (the app was restarted)
     connect_without_thread(window, pump, monkeypatch)
     window._poll_once()
     window._poll_once()
     assert pump.writes[-1][6] == 0 and not pump.writes[-1][0] >> proto.DIRECTION_CCW & 1
     assert console(window).count("sends its flow unit and direction when it stops") == 1  # said once
-    pump.input_data = fake_input(status=0b00000001)  # stopped
+    pump.input_data = fake_input(status=0b10000001)  # stopped
     window._poll_once()
     assert pump.writes[-1][6] == proto.unit_code("mL/min")
     assert pump.writes[-1][0] >> proto.DIRECTION_CCW & 1
+
+
+def test_in_local_mode_they_go_in_at_once(window, monkeypatch):
+    """Running from its touchscreen, the pump ignores the app: the unit and direction go in now,
+    so a later switch to Remote Mode doesn't hand it "L/S, clockwise"."""
+    pump = FakePump(fake_input(status=0b00000011))
+    connect_without_thread(window, pump, monkeypatch)
+    window._poll_once()
+    assert pump.writes[-1][6] == proto.unit_code("mL/min")
+    assert pump.writes[-1][0] >> proto.DIRECTION_CCW & 1
+    assert "sends its flow unit and direction when it stops" not in console(window)
 
 
 def test_reconnecting_sends_them_again(window, monkeypatch):

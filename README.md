@@ -240,28 +240,40 @@ the volume counter counts.
 ## Watching and controlling from another computer
 
 The computer cabled to the pump runs the app as usual. Your other computers (a laptop at home,
-a desktop in the office) can connect to that app over [Tailscale](https://tailscale.com), see what its
-screen shows (the pump's readouts and alarms, the swap bar, the columns and the run's events,
-its event log) and, if you allow it, ask it to do things. That computer then does them through its
-own buttons and writes each one in its event log with the other computer's name, so nothing is
-ever sent to the pump from two places.
+a desktop in the office) can show that computer's pump in their own window over
+[Tailscale](https://tailscale.com): the same layout, with that computer's readouts and alarms,
+event log, run history and column run, and, if you allow it, the buttons act there. That computer
+does each command through its own buttons and writes it in its event log with the other
+computer's name, so nothing is ever sent to the pump from two places.
 
 1. **On the pump's computer**: ⚙ Settings → **Remote** → Access: **Other computers can watch**,
    or **…watch and control**. It listens on its Tailscale address only (port 8651). Press **Pair
    a computer…**: it shows a 6-digit code for 10 minutes. (On Windows, allow the app through the
    firewall for Tailscale's addresses the first time.)
-2. **On the other computer**: open the app, press **Remote…** (Connection box), type the pump
-   computer's Tailscale name (`lab-pc`), press **Pair…** and type the code. Then
-   **Connect** shows the pump. Pairing is once per computer; **Unpair** on the pump's computer
-   takes it back.
-3. Controls: **Start**, **Stop**, **Set flow**, **Set direction** (refused while a run or the
-   pump is busy), and for a column run **Start swap**, **Done**, **Cancel**, **Swap now…**,
-   **Pause for…**, **Resume pump**, **Silence alarm** and the bottle masses. Each asks "Are you
-   sure?" first, and the answer from the pump's computer shows at the bottom of the window.
+2. **On the other computer**: in the **Pump** box at the top, pick **Pair another computer…**, type
+   the pump computer's Tailscale name (`lab-pc`) and the code. Pairing is once per computer;
+   **Unpair** on the pump's computer takes it back.
+3. Pick that computer in the **Pump** box: the window shows it (a blue banner says so) until you
+   pick **This computer** again, and opens on it next time. Settings and Notes stay this
+   computer's own; the column run's Setup is view-only (change it on the pump's computer).
+4. Start, Stop, Enable/Disable Remote, Reset volume and the run steps (Start swap, Done, Cancel,
+   Resume pump, End pause, skip the bottle masses) ask "Are you sure?" first. Parameters and
+   direction go straight through. The answer from the pump's computer shows in the banner.
+
+If the other computer stops answering (asleep, the app closed, Tailscale down), the window keeps
+trying by itself; after 10 s without news the readouts fade and the banner turns orange and says
+how long it's been. A window connected to its own pump, or running a column run itself, stays on
+it: disconnect or end the run first.
 
 The pump computer's top bar shows which computers are watching. Don't press **Connect** on
 the pump itself from a second computer: only one app may talk to the pump (see
 [Limitations](#limitations)). See [SECURITY.md](SECURITY.md) for how pairing and the tokens work.
+
+### Enable Remote on a running pump
+
+**Enable Remote** never changes what the pump is doing. If the pump is running from its touchscreen,
+the app asks which way it's turning (check the arrow on the pump's screen), then takes it over at
+its own flow rate and unit, so it keeps running in Remote Mode. A stopped pump stays stopped.
 
 ## Where files go
 
@@ -312,7 +324,7 @@ The app writes `pump_config.json` itself; you don't need to edit it.
 | `metadata_tokens` | Metadata fields and their values, in order |
 | `remote_access` | `off` (default), `watch` or `control`: what paired computers may do (⚙ → Remote) |
 | `remote_port` | Port the pump's computer listens on, on its Tailscale address (default 8651) |
-| `remote_address` | The pump computer's Tailscale name, last typed in the Remote window |
+| `remote_view` | The computer this window showed last (`name:port`), or empty for this computer's own pump |
 | `column_run_ntfy` | ntfy alerts: `enabled`, `click` (run sheet link), `events`, `heartbeat` |
 
 ## How it works
@@ -411,8 +423,8 @@ Three things about the REGLO make this different from talking to a PLC:
   and opening it again brings that window forward (it may be minimized or on another desktop).
 - **One app per pump.** In remote mode the app re-sends the whole command block every 100 ms, so
   a second app connected to the same pump (on another computer) would fight it and stop the
-  pump. To use the pump from another computer, use **Remote…** (that computer's app talks to the
-  pump's computer, not to the pump) or a remote desktop.
+  pump. To use the pump from another computer, pick the pump's computer in the **Pump** box (that
+  computer's app talks to the pump's computer, not to the pump) or use a remote desktop.
 - **Remote needs Tailscale** on both computers, and the pump computer's app open; an alert or a
   command can't reach a computer that's off or asleep.
 - **USB is for firmware only.** The REGLO's USB port can't control the pump, and the older
