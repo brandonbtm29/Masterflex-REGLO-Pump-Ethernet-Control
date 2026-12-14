@@ -68,12 +68,11 @@ def console(window):
 
 def test_off_until_switched_on(window, pump_gui):
     assert window.remote.access() == "off" and window.remote.server is None
-    dialog = pump_gui.SettingsDialog(window)
+    dialog = window.settings_panel
     tabs = [dialog.tabview.tabText(i) for i in range(dialog.tabview.count())]
     assert "Remote" in tabs
     assert dialog.remote_box.mode.currentData() == "off"
     assert not dialog.remote_box.pair_btn.isEnabled()
-    dialog.close()
 
 
 def test_waits_for_tailscale(window, monkeypatch):

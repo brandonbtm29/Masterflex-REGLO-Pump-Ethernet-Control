@@ -7,6 +7,23 @@ the last, and changes that break existing settings or workflows bump the first.
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-13
+
+The layout, second round.
+
+### Changed
+- **Control** is one section with the connection, mode and direction, and parameters (each can be
+  folded); 2.3.0's Connect, Controls and Parameters open it.
+- The **run history** is under the readouts, with the log buttons and Auto-Log; the **event log**
+  is the Event log section.
+- **Settings** is a section below Notes instead of a separate window, with an **Alerts** tab for
+  the phone alerts (moved from the column run's Setup). The top bar's button always says
+  **⚙ Settings**, and opens and closes it.
+- The pump's status (connection, status OK, running, mode, tube), who is watching and the version
+  are along the top beside Start and Remote; there is no status bar along the bottom.
+- **Notes**: the metadata tokens come first and take the room, with the notes under them.
+- The window's minimum width now fits the top bar and the panel as the theme draws them.
+
 ## [2.3.0] - 2026-12-13
 
 The layout release: one window with its sections down the left, as in Balance Streamer.

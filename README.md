@@ -24,10 +24,10 @@ any REGLO with Advanced Connectivity (models 78018-10, 78018-12, 78018-40 and si
 
 ## Features
 
-- **One window, sections down the left** (as in Balance Streamer): Connect, Controls, Parameters,
-  Run log and Notes for the pump, then Run, Setup, Calendar and Column log for a column run. Click a
-  section to open it beside the readouts; click it again (or ×) to close it. Start/Stop, alarms and
-  the swap bar stay along the top, and the readouts and the event log are always on screen.
+- **One window, sections down the left** (as in Balance Streamer): Control, Event log, Notes and
+  Settings, then Run, Setup, Calendar and Column log for a column run. Click a section to open it
+  beside the readouts; click it again (or ×) to close it. Start/Stop, the pump's status, alarms and
+  the swap bar stay along the top, and the readouts and the run history are always on screen.
 - **Connect by IP or search the network**: type the pump's address, or let the app find it.
 - **Live dashboard**: flow rate, cumulative volume, run time (and time left in a dispense),
   estimated RPM and batch progress as tiles that all fit on screen, plus run state, remote/local
@@ -64,7 +64,7 @@ any REGLO with Advanced Connectivity (models 78018-10, 78018-12, 78018-40 and si
   one talking to it. See [Watching and controlling from another computer](#watching-and-controlling-from-another-computer).
 - **Firmware helper**: copies a firmware file you downloaded onto a USB drive and shows the
   update steps for the pump.
-- **Knows when it's out of date**: the version is shown bottom right and turns orange when a
+- **Knows when it's out of date**: the version is shown top right and turns orange when a
   newer release is on GitHub (checked at start-up and daily; you can turn that off in ⚙ → App).
   **One-click updates** in ⚙ → App.
 - **Only one copy at a time**: opening the app again brings the open window to the front instead
@@ -121,12 +121,13 @@ In the app: enter the pump's IP address (or click the search button), click **Co
 
 ## Using it
 
-The sections down the left open in the panel beside the readouts: **Connect** (address, Search,
-Connect, Remote…), **Controls** (mode and direction), **Parameters**, **Run log** (the dispense run
-history and the CSV log), **Notes** (notes and metadata tokens), and the column run's **Run**,
-**Setup**, **Calendar** and **Column log**. The panel remembers its width, one for the pump's
-sections and one for the column run's, and the app opens with the section that was open last time.
-A dot on **Run** means a swap is due or a column run's alarm is on.
+The sections down the left open in the panel beside the readouts and the run history: **Control**
+(the connection, mode and direction, and parameters), **Event log**, **Notes** (metadata tokens,
+then notes), **Settings** (Hardware, App, Remote, Alerts, Firmware, Documentation; also the
+**⚙ Settings** button), and the column run's **Run**, **Setup**, **Calendar** and **Column log**.
+The panel remembers its width for each group, and the app opens with the section that was open
+last time. The pump's status (connection, status OK, running, local or remote mode, tube) is along
+the top beside Start and Remote. A dot on **Run** means a swap is due or a column run's alarm is on.
 
 | Control | What it does |
 |---|---|
@@ -144,7 +145,7 @@ A dot on **Run** means a swap is due or a column run's alarm is on.
 | Open Log Folder / Open Log File | Opens the data folder or the CSV log |
 | ⚙ → Hardware | Maximum drive RPM (for the RPM estimate; saved as you change it), icon buttons, the settings folder |
 | ⚙ → App | Version, **Check for Updates**, **Check for updates when the app starts** (on by default), a button to add the desktop icon again, **Open Log Folder** (the error log) and **Copy Diagnostics** |
-| Version (bottom right) | Turns orange when a newer release exists; click it to get to Check for Updates |
+| Version (top right) | Turns orange when a newer release exists; click it to get to Check for Updates |
 | ⚙ → Firmware | Copies a firmware file onto a USB drive and shows the pump's update steps |
 
 ## Column runs
@@ -204,7 +205,7 @@ pump address.
    pump's volume counter at both ends, cumulative bed volumes, who put it on and took it off,
    and notes. Double-click a note or a bottle mass to type it.
 
-**Phone alerts** (Setup) go to Discord, to ntfy, or both: swap due soon (priority 3 on
+**Phone alerts** (⚙ Settings → Alerts) go to Discord, to ntfy, or both: swap due soon (priority 3 on
 ntfy), due (4), a reminder every 15 min while it isn't done (5), a stop that isn't a swap (5), Done
 not pressed, the alarm clearing, a column finishing, the run starting or ending, and at 07:00 a
 **summary of the day's visits** (2). The summary is also a sign of life: if it hasn't arrived by
@@ -258,7 +259,7 @@ ever sent to the pump from two places.
    **Pause for…**, **Resume pump**, **Silence alarm** and the bottle masses. Each asks "Are you
    sure?" first, and the answer from the pump's computer shows at the bottom of the window.
 
-The pump computer's status bar shows which computers are watching. Don't press **Connect** on
+The pump computer's top bar shows which computers are watching. Don't press **Connect** on
 the pump itself from a second computer: only one app may talk to the pump (see
 [Limitations](#limitations)). See [SECURITY.md](SECURITY.md) for how pairing and the tokens work.
 
@@ -390,7 +391,7 @@ Three things about the REGLO make this different from talking to a PLC:
   and pauses it itself ([`dispense.py`](dispense.py)). It checks every 100 ms, so each dispense
   can run up to about 0.1 s longer than set, and the app must stay open and connected for the
   program to stop. In remote mode the pump also stops on its own if the app goes quiet.
-- **If the pump stops answering**, the status bar shows "No response from pump", the event log
+- **If the pump stops answering**, the status along the top shows "No response from pump", the event log
   says why, and the app keeps retrying. It logs again when the pump is back.
 - **RPM is an estimate.** The pump doesn't report its speed; the app scales the flow by the
   pump's maximum flow for the fitted tube, reached at the Max Drive RPM set in ⚙ → Hardware.

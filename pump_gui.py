@@ -1,6 +1,6 @@
 """Masterflex REGLO pump controller: a PyQt6 GUI that drives the pump over EtherNet/IP."""
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 import os
 import sys
@@ -77,10 +77,12 @@ import threading
 import time
 import webbrowser
 
-from PyQt6.QtCore import QByteArray, QLocale, QObject, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QByteArray, QEvent, QLocale, QObject, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QDoubleValidator,
+    QFont,
+    QFontMetrics,
     QIcon,
     QIntValidator,
     QKeySequence,
@@ -93,7 +95,6 @@ from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -155,7 +156,8 @@ ALARM_STYLE = (
     "border-radius: 4px; padding: 8px 12px; }"
 )
 MODE_NAMES = ["Continuous", "Time", "Volume"]
-RIGHT_PANEL_MIN = 320  # px the readouts and logs need beside the left panel
+RIGHT_PANEL_MIN = 350
+MIN_WINDOW_WIDTH = 800  # px the readouts and logs need beside the left panel
 HISTORY_COLUMNS = ["Date/Time", "Event", "Mode", "Flow", "In CSV", "Details"]
 FLOW_UNITS = proto.FLOW_UNITS
 TUBE_CODES_MM = proto.TUBE_CODES_MM
@@ -402,13 +404,17 @@ class DialogSignals(QObject):
     update_done = pyqtSignal(bool, str)  # (ok, message)
 
 
-class SettingsDialog(QDialog):
+class SettingsPanel(QWidget):
+    """The Settings section (the rail's Settings): hardware, the app and its updates, remote
+    access, phone alerts, firmware and documentation, as tabs. Everything takes effect (and is
+    saved) straight away: no Save button."""
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Settings & Documentation")
-        self.resize(520, 440)  # in front of the app's window only (it's modal), not every window
+        self.main = parent
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         self.tabview = QTabWidget()
         layout.addWidget(self.tabview)
@@ -522,6 +528,19 @@ class SettingsDialog(QDialog):
             self.remote_box = remote_ui.RemoteSettingsBox(parent.remote, open_client=parent.cmd_open_remote)
             self.tabview.addTab(self.remote_box, "Remote")
 
+        # Alerts tab: the column run's phone alerts (Discord, ntfy, heartbeat), from the Scheduler.
+        alerts = getattr(getattr(parent, "scheduler", None), "alerts_box", None)
+        if alerts is not None:
+            alerts_tab = QScrollArea()
+            alerts_tab.setWidgetResizable(True)
+            alerts_tab.setFrameShape(QScrollArea.Shape.NoFrame)
+            inner = QWidget()
+            inner_layout = QVBoxLayout(inner)
+            inner_layout.addWidget(alerts)
+            inner_layout.addStretch()
+            alerts_tab.setWidget(inner)
+            self.tabview.addTab(alerts_tab, "Alerts")
+
         # Firmware Tab
         fw_tab = QWidget()
         fw_layout = QVBoxLayout(fw_tab)
@@ -600,7 +619,7 @@ class SettingsDialog(QDialog):
             ):
                 webbrowser.open(release.url)
             return
-        main = self.parent()
+        main = self.main
         if main.busy_reason():
             self.update_status.setText(f"Version {release.version} is available. Stop the pump, then update.")
             return
@@ -635,7 +654,7 @@ class SettingsDialog(QDialog):
         if not ok:
             QMessageBox.warning(self, "Update", message)
             return
-        main = self.parent()
+        main = self.main
         busy = main.busy_reason()
         if busy:  # e.g. started from the pump's touchscreen while the update ran
             text = f"{message}\n\n{busy} Stop it, then close and reopen the app to start the new version."
@@ -657,7 +676,7 @@ class SettingsDialog(QDialog):
             self.diag_status.setText(f"Couldn't open the log folder: {e}")
 
     def on_copy_diagnostics(self):
-        QApplication.clipboard().setText(self.parent().diagnostics_text())
+        QApplication.clipboard().setText(self.main.diagnostics_text())
         self.diag_status.setText("Diagnostics copied. Paste them into a GitHub issue or an email.")
 
     # --- Desktop icon -------------------------------------------------------------------
@@ -668,19 +687,15 @@ class SettingsDialog(QDialog):
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             self.shortcut_status.setText(f"Couldn't create it: {e}")
             return
-        self.parent().record_desktop_icon({"path": path, "stamp": shortcuts.stamp(script_dir, ASSETS)})
+        self.main.record_desktop_icon({"path": path, "stamp": shortcuts.stamp(script_dir, ASSETS)})
         tip = " Drag it into the Dock to keep it there." if sys.platform == "darwin" else ""
         self.shortcut_status.setText(f"Created {path}.{tip}")
-        self.parent().log_msg(f"Desktop icon created: {path}")
+        self.main.log_msg(f"Desktop icon created: {path}")
 
     def on_toggle_icons(self, checked):
-        self.parent().config_data["use_icons"] = checked
-        self.parent().save_all_settings()
-        self.parent().update_button_styles()
-
-    def done(self, result):
-        self.rpm_spin.interpretText()  # a value typed but not yet entered is still saved
-        super().done(result)
+        self.main.config_data["use_icons"] = checked
+        self.main.save_all_settings()
+        self.main.update_button_styles()
 
     def on_create_update_drive(self):
         firmware_path, _ = QFileDialog.getOpenFileName(self, "Select Masterflex Firmware Update File")
@@ -695,7 +710,7 @@ class SettingsDialog(QDialog):
             filename = os.path.basename(firmware_path)
             dest = os.path.join(usb_path, filename)
             shutil.copy2(firmware_path, dest)
-            self.parent().log_msg(f"Firmware copied successfully to {dest}")
+            self.main.log_msg(f"Firmware copied successfully to {dest}")
 
             QMessageBox.information(
                 self,
@@ -708,7 +723,7 @@ class SettingsDialog(QDialog):
                 "4. Tap CHECK FOR UPDATES and follow the onscreen prompts.",
             )
         except Exception as e:
-            self.parent().log_error(f"Failed to copy firmware: {e}")
+            self.main.log_error(f"Failed to copy firmware: {e}")
             QMessageBox.critical(self, "Error", f"Failed to create update drive: {e}")
 
 
@@ -718,7 +733,7 @@ class MasterflexPumpGUI(QMainWindow):
 
         self.setWindowTitle("Masterflex REGLO Pump Control")
         self.resize(1000, 750)
-        self.setMinimumSize(800, 600)
+        self.setMinimumSize(MIN_WINDOW_WIDTH, 600)
 
         # Connection State
         self.plc = None
@@ -839,7 +854,7 @@ class MasterflexPumpGUI(QMainWindow):
         main_layout = QVBoxLayout(central_widget)
 
         # ---- TOP BAR ----
-        top_bar_layout = QHBoxLayout()
+        top_bar_layout = self.top_bar_layout = QHBoxLayout()
         top_bar_layout.setContentsMargins(5, 5, 5, 5)
         main_layout.addLayout(top_bar_layout)
 
@@ -857,11 +872,21 @@ class MasterflexPumpGUI(QMainWindow):
         self.remote_btn.clicked.connect(self.cmd_remote_toggle)
         top_bar_layout.addWidget(self.remote_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
+        # The pump's state in two lines of labels beside the buttons (filled in with the readouts,
+        # below); then, on the right, who is watching, the version and Settings.
+        self.status_strip = QWidget()
+        self.status_grid = QGridLayout(self.status_strip)
+        self.status_grid.setContentsMargins(14, 0, 0, 0)
+        self.status_grid.setHorizontalSpacing(18)
+        self.status_grid.setVerticalSpacing(0)
+        top_bar_layout.addWidget(self.status_strip, alignment=Qt.AlignmentFlag.AlignVCenter)
         top_bar_layout.addStretch()
+        self.top_right = QHBoxLayout()
+        top_bar_layout.addLayout(self.top_right)
 
         self.settings_btn = QPushButton("⚙ Settings")
-        self.settings_btn.clicked.connect(self.cmd_open_settings)
-        top_bar_layout.addWidget(self.settings_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self.settings_btn.clicked.connect(lambda: self.cmd_open_settings(toggle=True))
+        self.top_right.addWidget(self.settings_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         self.stop_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self.stop_shortcut.activated.connect(self.cmd_stop)
@@ -929,12 +954,12 @@ class MasterflexPumpGUI(QMainWindow):
         self._panel_widths = {}  # rail group -> the panel's width last time one of its sections was open
         self._section_pages = {}
         self._section_layouts = {}
-        for key in ("connect", "controls", "params", "notes"):
-            self._make_section_page(key, scroll=True)
-        self._make_section_page("runlog", scroll=False)
+        self._make_section_page("control", scroll=True)
+        self._make_section_page("events", scroll=False)
+        self._make_section_page("notes", scroll=False)
 
         # 1. Connection
-        conn_group = CollapsibleBox("Connection", plain=True)
+        conn_group = CollapsibleBox("Connection")
         conn_layout = QGridLayout(conn_group.content_area)
 
         conn_layout.addWidget(QLabel("Pump IP:"), 0, 0)
@@ -959,10 +984,10 @@ class MasterflexPumpGUI(QMainWindow):
         conn_layout.addWidget(self.remote_window_btn, 1, 2)
         conn_layout.setColumnStretch(1, 1)
 
-        self._section_layouts["connect"].addWidget(conn_group)
+        self._section_layouts["control"].addWidget(conn_group)
 
         # 2. Controls Frame
-        controls_group = CollapsibleBox("Operational Controls", plain=True)
+        controls_group = CollapsibleBox("Mode and Direction")
         controls_layout = QVBoxLayout(controls_group.content_area)
 
         self.mode_group = QButtonGroup(self)
@@ -1003,10 +1028,10 @@ class MasterflexPumpGUI(QMainWindow):
         dir_row.addStretch()
         controls_layout.addLayout(dir_row)
 
-        self._section_layouts["controls"].addWidget(controls_group)
+        self._section_layouts["control"].addWidget(controls_group)
 
         # 3. Parameter Settings Frame
-        params_group = CollapsibleBox("Parameter Settings", plain=True)
+        params_group = CollapsibleBox("Parameters")
         self.params_layout = QGridLayout(params_group.content_area)
 
         self.flow_limits_label = QLabel("Calibrated Limits:\nMin: -- | Max: --")
@@ -1051,9 +1076,8 @@ class MasterflexPumpGUI(QMainWindow):
         self.apply_params_btn.setStyleSheet(button_style(MASTERFLEX_ORANGE))
         self.apply_params_btn.clicked.connect(self.cmd_apply_params)
 
-        self._section_layouts["params"].addWidget(params_group)
-        for key in ("connect", "controls", "params"):
-            self._section_layouts[key].addStretch()
+        self._section_layouts["control"].addWidget(params_group)
+        self._section_layouts["control"].addStretch()
 
         # ---- RIGHT PANEL ----
         right_widget = QWidget()
@@ -1112,10 +1136,11 @@ class MasterflexPumpGUI(QMainWindow):
         monitor_layout.addWidget(self.tiles)
         right_panel.addWidget(monitor_group)
 
-        # 2. Run history (the Run log section) and the event log (under the readouts).
+        # 2. Run history (under the readouts) and the event log (the Event log section).
         history_box = QWidget()
         history_layout = QVBoxLayout(history_box)
         history_layout.setContentsMargins(0, 0, 0, 0)
+        history_layout.addWidget(QLabel("<b>Dispense Run History</b>"))
 
         # A table, newest first: one column per field instead of one long line per run.
         self.run_table = QTableWidget(0, len(HISTORY_COLUMNS))
@@ -1148,22 +1173,21 @@ class MasterflexPumpGUI(QMainWindow):
         events_box = QWidget()
         events_layout = QVBoxLayout(events_box)
         events_layout.setContentsMargins(0, 0, 0, 0)
-        events_layout.addWidget(QLabel("<b>System Event Log</b>"))
         self.console_textbox = QTextEdit()
         self.console_textbox.setReadOnly(True)
         events_layout.addWidget(self.console_textbox, 1)
         self.log_msg_ui("Ready. Enter Target and Connect.")
 
-        self._section_layouts["runlog"].addWidget(history_box, 1)
-        right_panel.addWidget(events_box, 1)
+        right_panel.addWidget(history_box, 1)
+        self._section_layouts["events"].addWidget(events_box, 1)
 
-        # 3. Experimental notes and metadata tokens (the Notes section); the run log's file
-        # buttons and Auto-Log go under the run history.
+        # 3. Metadata tokens and notes (the Notes section); the run log's file buttons and
+        # Auto-Log go under the run history.
         notes_group = CollapsibleBox("Experimental Notes", plain=True)
         notes_layout = QVBoxLayout(notes_group.content_area)
         notes_layout.setContentsMargins(0, 0, 0, 0)
 
-        notes_controls = QVBoxLayout()
+        notes_controls = QHBoxLayout()
         self.open_log_btn = QPushButton("Open Log Folder")
         self.open_log_btn.clicked.connect(self.cmd_open_log_folder)
         notes_controls.addWidget(self.open_log_btn)
@@ -1177,13 +1201,13 @@ class MasterflexPumpGUI(QMainWindow):
         self.auto_log_cb.setChecked(bool(self.config_data.get("auto_log", False)))
         self.auto_log_cb.toggled.connect(lambda _: self.save_all_settings())
         notes_controls.addWidget(self.auto_log_cb)
-        self._section_layouts["runlog"].addLayout(notes_controls)
+        notes_controls.addStretch()
+        history_layout.addLayout(notes_controls)
 
         self.notes_entry = QTextEdit()
         self.notes_entry.setPlaceholderText("Notes for the next runs (saved with each START row)")
-        self.notes_entry.setMinimumHeight(120)
-        self.notes_entry.setMaximumHeight(240)
-        notes_layout.addWidget(self.notes_entry, 1)
+        self.notes_entry.setMinimumHeight(110)
+        self.notes_entry.setMaximumHeight(200)
 
         # Metadata Tokens
         self.gb_tokens = CollapsibleBox("Metadata Tokens", expanded=True)
@@ -1194,7 +1218,7 @@ class MasterflexPumpGUI(QMainWindow):
         self.tokens_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.tokens_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tokens_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.tokens_list.setMaximumHeight(130)
+        self.tokens_list.setMinimumHeight(120)
         self.tokens_list.setStyleSheet(
             "QListWidget::item { border-bottom: 1px solid #444; padding: 2px; } QListWidget::item:selected { background: transparent; color: inherit; border-bottom: 1px solid #444; } QListWidget { border: none; background: transparent; }"
         )
@@ -1206,7 +1230,10 @@ class MasterflexPumpGUI(QMainWindow):
         self.tokens_outer_layout.addWidget(self.btn_add_tab_token)
 
         self.token_inputs = {}
-        notes_layout.addWidget(self.gb_tokens)
+        # Tokens first, taking the room; the notes below them.
+        notes_layout.addWidget(self.gb_tokens, 1)
+        notes_layout.addWidget(QLabel("<b>Notes</b>"))
+        notes_layout.addWidget(self.notes_entry)
 
         # Load tokens from config or inject defaults
         saved_tokens = self.config_data.get("metadata_tokens", {})
@@ -1216,12 +1243,9 @@ class MasterflexPumpGUI(QMainWindow):
         for name, val in saved_tokens.items():
             self.add_custom_token_ui(name, val)
 
-        self._section_layouts["notes"].addWidget(notes_group)
-        self._section_layouts["notes"].addStretch()
+        self._section_layouts["notes"].addWidget(notes_group, 1)
 
-        # 4. Status bar along the bottom of the window, version on the right.
-        status_bar = self.statusBar()
-        status_bar.setSizeGripEnabled(False)
+        # 4. The pump's state along the top (status_strip), version on the right.
         self.status_label = QLabel("Status: Disconnected")
         self.status_label.setStyleSheet("color: red; font-weight: bold;")
         self.lbl_mon_status = QLabel("Status OK: -")
@@ -1232,30 +1256,38 @@ class MasterflexPumpGUI(QMainWindow):
         self.remote_indicator.setStyleSheet("color: grey; font-weight: bold;")
         self.tube_indicator = QLabel("Tube: --")
         self.tube_indicator.setStyleSheet("color: grey; font-weight: bold;")
-        for label in (
-            self.status_label,
-            self.lbl_mon_status,
-            self.running_indicator,
-            self.remote_indicator,
-            self.tube_indicator,
-        ):
-            label.setContentsMargins(6, 0, 10, 0)
-            status_bar.addWidget(label)
+        # Three short lines in two columns, so they fit beside the buttons, each column as wide as
+        # its longest text (so nothing is cut off when the text changes).
+        columns = (
+            (self.status_label, self.lbl_mon_status, self.tube_indicator),
+            (self.running_indicator, self.remote_indicator),
+        )
+        longest = (("Status: No response from pump", "Tube Code 18 (1.52 mm ID)"), ("● Pump Running",))
+        small = QFont(self.font())
+        small.setPixelSize(11)
+        bold = QFont(small)
+        bold.setBold(True)
+        for col, (labels, texts) in enumerate(zip(columns, longest, strict=True)):
+            width = max(QFontMetrics(bold).horizontalAdvance(t) for t in texts) + 8
+            for row, label in enumerate(labels):
+                label.setFont(small)
+                label.setMinimumWidth(width)
+                self.status_grid.addWidget(label, row, col)
 
         # Which paired computers are watching this pump right now (remote_ui.py).
         self.remote_watchers_label = QLabel("")
         self.remote_watchers_label.setStyleSheet("color: #4da3ff; font-weight: bold;")
         self.remote_watchers_label.setToolTip("Paired computers watching this pump (Settings > Remote)")
-        status_bar.addPermanentWidget(self.remote_watchers_label)
+        self.top_right.insertWidget(0, self.remote_watchers_label, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        # Version, bottom right. Turns orange when GitHub has a newer release (see start_update_check).
+        # Version, top right. Turns orange when GitHub has a newer release (see start_update_check).
         self.version_btn = QPushButton(f"v{__version__}")
         self.version_btn.setFlat(True)
         self.version_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.version_btn.setToolTip("Version of this app. Click for updates.")
         self.version_btn.setStyleSheet(VERSION_STYLE_CURRENT)
         self.version_btn.clicked.connect(lambda: self.cmd_open_settings(tab="App"))
-        status_bar.addPermanentWidget(self.version_btn)
+        self.top_right.insertWidget(1, self.version_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         self.apply_loaded_settings()
         self.log_msg("Application started. Ready to connect.")
@@ -1281,20 +1313,7 @@ class MasterflexPumpGUI(QMainWindow):
             if box.title_text in collapsed:
                 box.set_expanded(False)
             box.toggled_by_user = self._section_toggled
-        # The pump's sections never scroll sideways, so the panel is at least as wide as they need.
-        # And the window is never narrower than the rail, that panel and the readouts need
-        # (bigger fonts or display scaling make them wider), or they'd overlap.
-        bar = self._section_pages["params"].verticalScrollBar().sizeHint().width()
-        widths = [
-            page.widget().minimumSizeHint().width()
-            for page in self._section_pages.values()
-            if isinstance(page, QScrollArea)
-        ]
-        self.panel.setMinimumWidth(max(widths) + bar + 12)
-        rail_width = self.rail.width()
-        self.setMinimumWidth(
-            max(self.minimumWidth(), rail_width + self.panel.minimumWidth() + RIGHT_PANEL_MIN + 40)
-        )
+        self._fit_minimums()
         self.update_control_states()
         # Column runs (scheduler_tab.py): its swap bar goes above everything, and its pages are the
         # rail's Column run sections, in the same panel.
@@ -1306,6 +1325,10 @@ class MasterflexPumpGUI(QMainWindow):
         for key in rail.COLUMN_PAGES:
             self._section_pages[key] = self.scheduler
         self.scheduler.page_hook = self._scheduler_page_shown
+        # Settings: a section too (with the Scheduler's phone alerts on its Alerts tab).
+        self.settings_panel = SettingsPanel(self)
+        self.section_stack.addWidget(self.settings_panel)
+        self._section_pages["settings"] = self.settings_panel
         self.open_section("run" if self.scheduler.active() else rail.DEFAULT_SECTION)
         # A dot on Run while a swap is due or a column run's alarm is on.
         self._rail_timer = QTimer(self)
@@ -1313,6 +1336,30 @@ class MasterflexPumpGUI(QMainWindow):
         self._rail_timer.start(1000)
 
     # --- The section rail and its panel (rail.py) ------------------------------------------
+
+    def _fit_minimums(self):
+        """The pump's sections never scroll sideways, so the panel is at least as wide as they
+        need; and the window is never narrower than the top bar, or the rail, that panel and the
+        readouts side by side (bigger fonts, display scaling or the theme make them wider)."""
+        bar = self._section_pages["control"].verticalScrollBar().sizeHint().width()
+        widths = [
+            page.widget().minimumSizeHint().width()
+            for page in self._section_pages.values()
+            if isinstance(page, QScrollArea)
+        ]
+        self.panel.setMinimumWidth(max(widths) + bar + 12)
+        body = self.rail.width() + self.panel.minimumWidth() + RIGHT_PANEL_MIN + 40
+        top = self.top_bar_layout.minimumSize().width() + 20
+        self.setMinimumWidth(max(MIN_WINDOW_WIDTH, body, top))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_minimums()  # the theme and fonts are final once the window is shown
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange) and hasattr(self, "rail"):
+            self._fit_minimums()
 
     def _make_section_page(self, key, scroll=True):
         """A page of the panel for one of the pump's sections; ``scroll`` for a tall form."""
@@ -1338,7 +1385,7 @@ class MasterflexPumpGUI(QMainWindow):
     def open_section(self, key):
         """Show section ``key`` in the panel (None: close the panel)."""
         if key is not None and not rail.known(key):
-            key = rail.DEFAULT_SECTION
+            key = rail.section_key(key) or rail.DEFAULT_SECTION
         self._remember_panel_width()
         old_group = rail.group(self.open_section_key) if self.open_section_key else None
         self.open_section_key = key
@@ -1374,7 +1421,8 @@ class MasterflexPumpGUI(QMainWindow):
         total = sum(self.body_splitter.sizes())
         if total <= 0:
             total = max(600, self.width() - self.rail.width() - 20)
-        want = self._panel_widths.get(group) or (int(total * 0.62) if group == "column" else 380)
+        default = {"column": int(total * 0.62), "app": 560}.get(group, 400)
+        want = self._panel_widths.get(group) or default
         want = max(self.panel.minimumWidth(), min(want, total - RIGHT_PANEL_MIN))
         self.body_splitter.setSizes([want, max(RIGHT_PANEL_MIN, total - want)])
 
@@ -1650,13 +1698,17 @@ class MasterflexPumpGUI(QMainWindow):
         except ValueError:
             self.log_error("Invalid Max RPM value.")
 
-    def cmd_open_settings(self, tab=None):
-        dialog = SettingsDialog(self)
+    def cmd_open_settings(self, tab=None, toggle=False):
+        """Open the Settings section (on ``tab``); ``toggle``: close it if it's open."""
+        if toggle and self.open_section_key == "settings":
+            self.open_section(None)
+            return
+        self.open_section("settings")
         if tab:
-            for i in range(dialog.tabview.count()):
-                if dialog.tabview.tabText(i) == tab:
-                    dialog.tabview.setCurrentIndex(i)
-        dialog.exec()
+            panel = self.settings_panel
+            for i in range(panel.tabview.count()):
+                if panel.tabview.tabText(i) == tab:
+                    panel.tabview.setCurrentIndex(i)
 
     def cmd_open_remote(self):
         """The Remote window: this app watching (and controlling) another computer's pump."""
@@ -1806,7 +1858,7 @@ class MasterflexPumpGUI(QMainWindow):
         restored = bool(self.restoreGeometry(geometry))
         if "section" in state:  # the section open last time (None: the panel was closed)
             section = state["section"]
-            self.open_section(section if isinstance(section, str) and rail.known(section) else None)
+            self.open_section(rail.section_key(section) if isinstance(section, str) else None)
         return restored
 
     def _splitters(self):
@@ -1879,8 +1931,10 @@ class MasterflexPumpGUI(QMainWindow):
             self.discover_btn.setText("🔍 Search" if use_icons else "Search Network")
         self.discover_btn.setToolTip("Search the network for the pump and fill in its address")
 
-        self.settings_btn.setText("⚙" if use_icons else "⚙ Settings")
-        self.settings_btn.setToolTip("Settings: hardware, updates, firmware and documentation")
+        self.settings_btn.setText("⚙ Settings")
+        self.settings_btn.setToolTip(
+            "Settings: updates, remote access, phone alerts, firmware and documentation"
+        )
 
         self.reset_vol_btn.setText("🔄" if use_icons else "Reset Vol")
         self.reset_vol_btn.setToolTip("Reset Cumulative Volume" if use_icons else "")

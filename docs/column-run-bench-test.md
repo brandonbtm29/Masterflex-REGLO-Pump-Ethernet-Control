@@ -15,7 +15,7 @@ answers like the REGLO.
 
 1. Press **Disable Remote** (or switch to local mode at the touchscreen). Start the pump at its
    touchscreen.
-2. Does the app's status bar say *Pump Running*, and does **Cum. Volume** go up?
+2. Does the app's status (top) say *Pump Running*, and does **Cum. Volume** go up?
 3. Stop it at the touchscreen. Does the app show *Pump Stopped* within a second or two?
 
 If yes, the app can be the watcher while the pump runs by itself.
@@ -63,7 +63,7 @@ then on again. Does it start running by itself? (The app reports the gap either 
 Start a test column run (Setup, any schedule; End run afterwards). While the pump
 runs, open the head.
 
-- The status bar says *head open* and the red banner says the head is open, with a sound.
+- The status along the top says *head open* and the red banner says the head is open, with a sound.
 - **Resume pump** refuses while it's open, and a swap never resumes by itself while it's open.
 
 ## 7. Closing the app during a run

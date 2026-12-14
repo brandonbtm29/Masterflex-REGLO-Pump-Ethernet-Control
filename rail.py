@@ -16,32 +16,40 @@ except ImportError:  # a Qt without its SVG module: the rail shows words only
 
 # key, rail label, panel title, group, icon: an SVG path in a 24 x 24 box, drawn as a 2 px line.
 SECTIONS = (
-    ("connect", "Connect", "Connection", "pump", "M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"),
     (
-        "controls",
-        "Controls",
-        "Mode and direction",
+        "control",
+        "Control",
+        "Connection, mode and parameters",
         "pump",
         "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6",
     ),
-    ("params", "Parameters", "Parameters", "pump", "M12 14l4-4M3.34 19a10 10 0 1 1 17.32 0"),
     (
-        "runlog",
-        "Run log",
-        "Dispense run history",
+        "events",
+        "Event log",
+        "System event log",
         "pump",
         "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
     ),
-    ("notes", "Notes", "Notes and metadata", "pump", "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"),
+    ("notes", "Notes", "Metadata and notes", "pump", "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"),
+    (
+        "settings",
+        "Settings",
+        "Settings",
+        "app",
+        "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3"
+        "M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1",
+    ),
     ("run", "Run", "Column run", "column", "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM10 8l6 4-6 4z"),
     ("setup", "Setup", "Column run set-up", "column", "M3 6h18M3 12h18M3 18h18M7 4v4M15 10v4M11 16v4"),
     ("calendar", "Calendar", "Visits", "column", "M3 5h18v16H3zM16 3v4M8 3v4M3 10h18"),
     ("log", "Column log", "Fraction log", "column", "M3 3h18v18H3zM3 9h18M3 15h18M9 3v18"),
 )
 SECTION_KEYS = [s[0] for s in SECTIONS]
-GROUPS = {"pump": "Pump", "column": "Column run"}
+GROUPS = {"pump": "Pump", "app": "", "column": "Column run"}  # "": no heading, just a line
 COLUMN_PAGES = {"run": 0, "setup": 1, "calendar": 2, "log": 3}  # the Scheduler's pages
-DEFAULT_SECTION = "connect"
+DEFAULT_SECTION = "control"
+# 2.3.0's sections that went into others in 2.4.0 (a key saved in window_state.json).
+MERGED = {"connect": "control", "controls": "control", "params": "control", "runlog": "events"}
 _BY_KEY = {s[0]: s for s in SECTIONS}
 ICON_COLOR = "#9aa0a6"  # readable on the dark and the light theme
 ON_COLOR = "#F04E23"  # Masterflex orange while the section is open
@@ -64,6 +72,12 @@ def title(key):
 
 def group(key):
     return _BY_KEY[key][3]
+
+
+def section_key(key):
+    """The section a saved key means now (None if it's no section)."""
+    key = MERGED.get(key, key)
+    return key if key in _BY_KEY else None
 
 
 def known(key):
@@ -123,9 +137,10 @@ class SectionRail(QScrollArea):
                     line.setFrameShape(QFrame.Shape.HLine)
                     line.setStyleSheet("color: #555;")
                     layout.addWidget(line)
-                heading = QLabel(GROUPS[grp].upper())
-                heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                layout.addWidget(heading)
+                if GROUPS[grp]:
+                    heading = QLabel(GROUPS[grp].upper())
+                    heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    layout.addWidget(heading)
                 last_group = grp
             button = QToolButton()
             button.setText(text)

@@ -67,19 +67,30 @@ def test_the_rail_opens_the_pump_and_column_run_sections(window):
     import rail
 
     assert list(window.rail.buttons) == rail.SECTION_KEYS
-    assert window.open_section_key == "connect" and window.panel_title.text() == "Connection"
+    assert rail.SECTION_KEYS[:4] == ["control", "events", "notes", "settings"]
+    assert (
+        window.open_section_key == "control"
+        and window.panel_title.text() == "Connection, mode and parameters"
+    )
     assert window.scheduler.bar.isHidden()
     window.rail.buttons["setup"].click()
     assert window.open_section_key == "setup" and window.scheduler.pages.currentIndex() == 1
     assert window.section_stack.currentWidget() is window.scheduler
-    assert window.rail.buttons["setup"].isChecked() and not window.rail.buttons["connect"].isChecked()
+    assert window.rail.buttons["setup"].isChecked() and not window.rail.buttons["control"].isChecked()
     window.rail.buttons["setup"].click()  # the open one again closes the panel
     assert window.open_section_key is None and window.panel.isHidden()
     window.scheduler.show_page(2)  # the Scheduler showing a page from code opens its section
     assert window.open_section_key == "calendar" and not window.panel.isHidden()
-    window.rail.buttons["runlog"].click()
-    assert window.section_stack.currentWidget() is window._section_pages["runlog"]
-    assert window.run_table.isVisibleTo(window._section_pages["runlog"])
+    window.rail.buttons["events"].click()
+    assert window.console_textbox.isVisibleTo(window._section_pages["events"])
+    assert window.run_table.isVisibleTo(window.main_view)  # the run history is under the readouts
+    window.open_section("params")  # a section saved by 2.3.0 means the one it went into
+    assert window.open_section_key == "control"
+    window.open_section("runlog")
+    assert window.open_section_key == "events"
+    # The pump's state is along the top now, beside Start and Remote, not along the bottom.
+    assert window.status_strip.isAncestorOf(window.status_label)
+    assert window.status_strip.isAncestorOf(window.tube_indicator)
 
 
 def test_set_up_shows_the_calendar(sched):
