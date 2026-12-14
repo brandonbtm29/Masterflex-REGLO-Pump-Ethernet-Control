@@ -1,6 +1,6 @@
 """Masterflex REGLO pump controller: a PyQt6 GUI that drives the pump over EtherNet/IP."""
 
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 
 import os
 import sys
@@ -66,6 +66,7 @@ COLUMN_RUNS_DIR = os.path.join(LOG_DIR, "Column runs")  # one folder per column 
 SIMULATOR_NAMES = ("sim", "simulator")  # pump addresses that connect to simpump.SimulatedPump
 ASSETS = os.path.join(script_dir, "assets")
 APP_NAME = "Masterflex REGLO Pump Control"
+DEFAULT_TOKENS = ("Column Name", "Material", "Bed length", "Run #")  # a new install's metadata tokens
 
 import html
 import json
@@ -530,10 +531,10 @@ class SettingsPanel(QWidget):
         app_layout.addStretch()
         self.tabview.addTab(app_tab, "App")
 
-        # Remote tab: other computers watching or controlling this pump over Tailscale (remote_ui.py)
+        # Sharing tab: other computers watching or controlling this pump over Tailscale (remote_ui.py)
         if getattr(parent, "remote", None) is not None:
             self.remote_box = remote_ui.RemoteSettingsBox(parent.remote)
-            self.tabview.addTab(self.remote_box, "Remote")
+            self.tabview.addTab(self.remote_box, "Sharing")
 
         # Alerts tab: the column run's phone alerts (Discord, ntfy, heartbeat), from the Scheduler.
         alerts = getattr(getattr(parent, "scheduler", None), "alerts_box", None)
@@ -793,7 +794,7 @@ class MasterflexPumpGUI(QMainWindow):
 
         # Who is on duty, for the alerts (written from the lab's roster; see ntfy_notify.Rota).
         self.duty_rota_path = os.path.join(DATA_DIR, "Settings", "duty_rota.csv")
-        # Other computers watching or controlling this pump over Tailscale (Settings > Remote).
+        # Other computers watching or controlling this pump over Tailscale (Settings > Sharing).
         # Made before the window so it keeps the event log from the first line.
         self.remote = remote_ui.RemoteHost(self, APP_DIR, __version__)
         self.view = remote_view.IDLE  # becomes a RemoteView at the end of setup_ui
@@ -1240,6 +1241,10 @@ class MasterflexPumpGUI(QMainWindow):
             "QListWidget::item { border-bottom: 1px solid #444; padding: 2px; } QListWidget::item:selected { background: transparent; color: inherit; border-bottom: 1px solid #444; } QListWidget { border: none; background: transparent; }"
         )
 
+        hint = QLabel("Ticked tokens are stamped on every START and END row of the run log.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: grey;")
+        self.tokens_outer_layout.addWidget(hint)
         self.tokens_outer_layout.addWidget(self.tokens_list)
 
         self.btn_add_tab_token = QPushButton("+ Add Token")
@@ -1247,18 +1252,20 @@ class MasterflexPumpGUI(QMainWindow):
         self.tokens_outer_layout.addWidget(self.btn_add_tab_token)
 
         self.token_inputs = {}
+        self.token_checks = {}  # ticked: the token is stamped on every log row
         # Tokens first, taking the room; the notes below them.
         notes_layout.addWidget(self.gb_tokens, 1)
         notes_layout.addWidget(QLabel("<b>Notes</b>"))
         notes_layout.addWidget(self.notes_entry)
 
-        # Load tokens from config or inject defaults
+        # Load tokens from config or inject defaults. (No Flow rate token: every row has the setpoint
+        # in its Flow Rate column already, and a typed copy goes stale.)
         saved_tokens = self.config_data.get("metadata_tokens", {})
         if not saved_tokens:
-            saved_tokens = {"Column Name": "", "Material": "", "Flow rate": "", "Bed length": "", "Run #": ""}
-
+            saved_tokens = dict.fromkeys(DEFAULT_TOKENS, "")
+        not_saved = set(self.config_data.get("metadata_tokens_off") or [])
         for name, val in saved_tokens.items():
-            self.add_custom_token_ui(name, val)
+            self.add_custom_token_ui(name, val, save=name not in not_saved)
 
         self._section_layouts["notes"].addWidget(notes_group, 1)
 
@@ -1303,7 +1310,7 @@ class MasterflexPumpGUI(QMainWindow):
         # Which paired computers are watching this pump right now (remote_ui.py).
         self.remote_watchers_label = QLabel("")
         self.remote_watchers_label.setStyleSheet("color: #4da3ff; font-weight: bold;")
-        self.remote_watchers_label.setToolTip("Paired computers watching this pump (Settings > Remote)")
+        self.remote_watchers_label.setToolTip("Paired computers watching this pump (Settings > Sharing)")
         self.top_right.insertWidget(0, self.remote_watchers_label, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         # Version, top right. Turns orange when GitHub has a newer release (see start_update_check).
@@ -1640,6 +1647,11 @@ class MasterflexPumpGUI(QMainWindow):
             self.config_data["metadata_tokens"] = {
                 k: self.token_inputs[k].text() for k in self.get_token_order() if k in self.token_inputs
             }
+            self.config_data["metadata_tokens_off"] = [
+                k
+                for k in self.get_token_order()
+                if k in self.token_checks and not self.token_checks[k].isChecked()
+            ]
 
         # Write a temp file and swap it in, so a crash mid-save can't leave a broken file.
         tmp = self.config_file + ".tmp"
@@ -1675,7 +1687,8 @@ class MasterflexPumpGUI(QMainWindow):
                 if name.lower() == "flow rate":
                     ent.setText(text)
 
-    def add_custom_token_ui(self, name, value):
+    def add_custom_token_ui(self, name, value, save=True):
+        """One token: a tick (stamp it on every log row or not), its name, its value, and −."""
         ent = QLineEdit(value)
         if name.lower() == "flow rate":
             ent.setEnabled(False)
@@ -1686,10 +1699,26 @@ class MasterflexPumpGUI(QMainWindow):
         row_layout = QHBoxLayout(row_widget)
         row_layout.setContentsMargins(0, 0, 0, 0)
 
+        ent.setCursorPosition(0)  # a long value shows its start
+        ent.setToolTip(value)
+        ent.textChanged.connect(ent.setToolTip)
+        check = QCheckBox()
+        check.setChecked(save)
+        check.setToolTip(
+            f"Ticked: every START and END row in the run log gets a {name} column with this value"
+        )
+        row_layout.addWidget(check)
         lbl = QLabel(name + ":")
         lbl.setMinimumWidth(80)
         row_layout.addWidget(lbl)
         row_layout.addWidget(ent)
+
+        def shown(on, label=lbl):
+            label.setStyleSheet("" if on else "color: grey;")
+
+        shown(save)
+        check.toggled.connect(shown)
+        check.toggled.connect(lambda _on: self.save_all_settings())
 
         btn_del = QPushButton("−")
         btn_del.setFixedWidth(24)
@@ -1704,6 +1733,7 @@ class MasterflexPumpGUI(QMainWindow):
         self.tokens_list.addItem(item)
         self.tokens_list.setItemWidget(item, row_widget)
         self.token_inputs[name] = ent
+        self.token_checks[name] = check
 
     def cmd_remove_token(self, name):
         """The token's − button: asks first, since the value is lost and new log rows lose the column."""
@@ -1723,6 +1753,7 @@ class MasterflexPumpGUI(QMainWindow):
                     self.tokens_list.takeItem(i)
                     break
             self.token_inputs.pop(name)
+            self.token_checks.pop(name, None)
 
     def get_token_order(self):
         order = []
@@ -2558,9 +2589,11 @@ class MasterflexPumpGUI(QMainWindow):
     # (runlog.FIXED columns + one per metadata token), so columns stay aligned in the files.
 
     def _token_values(self):
+        """The ticked tokens, for a log row."""
         values = {}
         for name in self.get_token_order():
-            if name in self.token_inputs:
+            check = self.token_checks.get(name)
+            if name in self.token_inputs and (check is None or check.isChecked()):
                 column = f"{name} (token)" if name in runlog.FIXED else name
                 values[column] = self.token_inputs[name].text()
         return values

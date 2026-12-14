@@ -73,7 +73,7 @@ def test_off_until_switched_on(window, pump_gui):
     assert window.remote.access() == "off" and window.remote.server is None
     dialog = window.settings_panel
     tabs = [dialog.tabview.tabText(i) for i in range(dialog.tabview.count())]
-    assert "Remote" in tabs
+    assert "Sharing" in tabs
     assert dialog.remote_box.mode.currentData() == "off"
     assert not dialog.remote_box.pair_btn.isEnabled()
 
@@ -103,7 +103,7 @@ def test_watching_the_pump_and_its_log(remote, qapp):
     window.log_msg("Something new")
     later = ask(qapp, lambda: client.state(since=last))
     assert [line.split("  ", 1)[1] for _, line, _ in later["log"]] == ["Something new"]
-    assert wait_for(qapp, lambda: window.remote_watchers_label.text() == "Remote: MacBook", 3)
+    assert wait_for(qapp, lambda: window.remote_watchers_label.text() == "Watching: MacBook", 3)
 
 
 def test_pump_commands_go_through_the_windows_own_buttons(remote, qapp):
@@ -111,7 +111,7 @@ def test_pump_commands_go_through_the_windows_own_buttons(remote, qapp):
     window.output_data[0] = 1
     reply = ask(qapp, lambda: client.command("pump.stop"))
     assert reply["ok"] and not run_bit(window)
-    assert "Remote (MacBook): Stop the pump." in console(window)
+    assert "From MacBook: Stop the pump." in console(window)
     reply = ask(qapp, lambda: client.command("pump.flow", flow=0.4))
     assert reply["ok"] and window.flow_entry.text() == "0.4"
     assert "Parameters applied." in reply["messages"]
@@ -138,7 +138,7 @@ def test_watch_only(remote, qapp):
     with pytest.raises(remote_api.RemoteError) as e:
         ask(qapp, lambda: client.command("pump.stop"))
     assert e.value.status == 403
-    assert "Remote (MacBook)" not in console(window)
+    assert "From MacBook" not in console(window)
 
 
 def test_a_swap_from_another_computer(remote, qapp):
@@ -261,7 +261,7 @@ def test_the_window_shows_another_computers_pump(viewer, qapp):
     other.start_stop_btn.click()
     assert other.asked[-1] == "Stop the pump?"
     assert wait_for(qapp, lambda: not run_bit(window))
-    assert "Remote (MacBook): Stop the pump." in console(window)
+    assert "From MacBook: Stop the pump." in console(window)
     # Parameters: typed here, sent with Apply (no question), applied there.
     other.flow_entry.setText("0.4")
     other.view.mark_dirty()
