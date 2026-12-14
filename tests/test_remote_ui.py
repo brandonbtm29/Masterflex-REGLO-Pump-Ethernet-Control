@@ -1,14 +1,17 @@
-"""Remote access end to end: the window's server on 127.0.0.1, a client, and the Remote window."""
+"""Remote access end to end: the window's server on 127.0.0.1, a client, and a second window showing
+the first one's pump (remote_view.py)."""
 
 import socket
+import struct
 import threading
 import time
 
 import pytest
+from conftest import fake_input
 from test_scheduler_tab import RUNNING, STOPPED, T0, H, run_bit, sched, start, status  # noqa: F401
 
+import protocol as proto
 import remote_api
-import remote_ui
 
 
 def free_port():
@@ -89,8 +92,12 @@ def test_watching_the_pump_and_its_log(remote, qapp):
     state = ask(qapp, client.state)
     pump = state["pump"]
     assert pump["connected"] and pump["running"] and pump["remote"]
-    assert pump["tiles"][0].startswith("Flow Rate") and pump["unit"] == "mL/min"
-    assert state["access"] == "control" and state["run"]["status"] == "setup"
+    assert pump["tiles"][0].startswith("Flow Rate") and pump["params"]["unit"] == "mL/min"
+    assert state["access"] == "control" and state["run"]["dict"]["status"] == "setup"
+    # The run and the history come again only when they've changed.
+    again = ask(qapp, lambda: client.state(run=state["run"]["key"], hist=state["history"]["rev"]))
+    assert "dict" not in again["run"] and "rows" not in again["history"]
+    assert again["run"]["key"] == state["run"]["key"]
     assert any("Application started" in line for _, line, _ in state["log"])
     last = state["log"][-1][0]
     window.log_msg("Something new")
@@ -142,22 +149,20 @@ def test_a_swap_from_another_computer(remote, qapp):
     tab.clock.t = T0 + 3 * H + 30
     tab.tick(tab.clock.t)
     run = ask(qapp, client.state)["run"]
-    assert run["bar"]["due"] and run["bar"]["start"] and "Swap due now" in run["bar"]["html"]
-    assert run["rows"] and run["headers"][0] == "Column"
+    assert run["active"] and run["dict"]["run_id"] == "C2612" and run["dict"]["status"] == "running"
     reply = ask(qapp, lambda: client.command("run.start_swap", who="AB"))
     assert reply["ok"] and tab.run.swap and not run_bit(window)
     status(window, STOPPED, 145.0)
     tab.clock.t += 60
     tab.tick(tab.clock.t)
-    bar = ask(qapp, client.state)["run"]["bar"]
-    assert "Swap in progress" in bar["html"] and bar["done"] and bar["cancel"]
+    assert ask(qapp, client.state)["run"]["dict"]["swap"]["who"] == "AB"
     reply = ask(qapp, lambda: client.command("run.done"))
     assert reply["ok"] and run_bit(window) and tab.run.swap is None
     status(window, RUNNING, 145.0)
     tab.clock.t += 1
     tab.tick(tab.clock.t)
-    bar = ask(qapp, client.state)["run"]["bar"]
-    assert bar["bottles"] == [["3", "3"], ["4", "4"]] or [c for c, _ in bar["bottles"]] == ["3", "4"]
+    weigh = ask(qapp, client.state)["run"]["dict"]["weigh"]
+    assert weigh["columns"] == ["3", "4"]
     reply = ask(qapp, lambda: client.command("run.save_bottles", values={"3": [200.5, None]}))
     assert not reply["ok"] and "Column 4" in reply["messages"][0]
     reply = ask(
@@ -189,58 +194,191 @@ def test_no_run_no_run_commands(remote, qapp):
     assert not reply["ok"] and "No column run" in reply["messages"][0]
 
 
-def test_the_remote_window(remote, qapp, tmp_path, monkeypatch):
-    window, _, tab, client = remote
+# --- a second window showing the first one's pump (remote_view.py) --------------------------------
+
+
+@pytest.fixture
+def viewer(remote, pump_gui, qapp, tmp_path, monkeypatch):
+    """A second window (the MacBook's), paired with the first and showing its pump."""
+    window, pump, tab, client = remote
     window.update_dashboard()
+    other = pump_gui.MasterflexPumpGUI()
+    other.config_data["remote_access"] = "off"  # it doesn't serve: it only shows the first window
+    other.timer.stop()
+    other.scheduler.timer.stop()
+    other.scheduler.clock = tab.clock
+    asked = []
+
+    def confirm(title, text):
+        asked.append(title)
+        return True
+
+    other._confirm = confirm
+    other.asked = asked
     creds = remote_api.Credentials(str(tmp_path / "creds.json"))
-    port = window.remote.server.address[1]
-    creds.set("127.0.0.1", port, client.token, "Lab PC")
-    config = {"remote_address": f"127.0.0.1:{port}"}
-    win = remote_ui.RemoteWindow(config, creds)
-    monkeypatch.setattr(win, "_sure", lambda title, text: True)
+    creds.set("127.0.0.1", window.remote.server.address[1], client.token, "Lab PC")
+    other.view.credentials = creds
+    other.view.fill_picker()
     try:
-        win.cmd_connect()
-        assert wait_for(qapp, lambda: win.state is not None)
-        assert "Connected to" in win.conn_label.text() and "watch and control" in win.conn_label.text()
-        assert win.tiles[0].text().startswith("Flow Rate") and win.stop_btn.isEnabled()
-        assert "Application started" in win.log.toPlainText()
-        window.output_data[0] = 1
-        win.stop_btn.click()
-        assert wait_for(qapp, lambda: not run_bit(window))
-        assert wait_for(qapp, lambda: "Stop the pump: done" in win.result_label.text())
-        # A swap bar shows there too, and Start swap works from here.
-        start(tab)
-        window.output_data[0] = 1
-        tab.clock.t = T0 + 3 * H + 30
-        tab.tick(tab.clock.t)
-        win.poll()
-        assert wait_for(qapp, lambda: not win.bar.isHidden() and not win.start_swap_btn.isHidden())
-        win.who.setCurrentText("Alex")
-        win.start_swap_btn.click()
-        assert wait_for(qapp, lambda: tab.run.swap is not None)
-        assert tab.run.swap["who"] == "Alex"
-        win.disconnect()
-        assert win.client is None and win.bar.isHidden()
+        yield window, pump, tab, other
     finally:
-        win.close()
+        other.view.link.stop()
+        other.connected = False
+        other.close()
 
 
-def test_pairing_from_the_remote_window(remote, qapp, tmp_path, monkeypatch):
-    window, _, _, _ = remote
+def show_lab_pc(other, qapp):
+    choice = other.view.choices()[0]
+    assert choice[0] == "Lab PC"
+    assert other.view.show(choice)
+    assert wait_for(qapp, lambda: other.view.state is not None)
+
+
+def test_the_window_shows_another_computers_pump(viewer, qapp):
+    window, _, _, other = viewer
+    window.log_msg("Something on the lab PC")
+    own_flow = other.flow_entry.text()
+    assert [other.pc_picker.itemText(i) for i in range(other.pc_picker.count())] == [
+        "This computer",
+        "Lab PC",
+        "Pair another computer…",
+    ]
+    show_lab_pc(other, qapp)
+    assert wait_for(qapp, lambda: "Something on the lab PC" in other.remote_console.toPlainText())
+    # The same layout, filled from the other computer.
+    assert other.windowTitle().endswith(": Lab PC") and other.pc_picker.currentText() == "Lab PC"
+    assert other.status_label.text() == window.status_label.text() == "Status: Connected (IP)"
+    assert other.lbl_mon_flow.text() == window.lbl_mon_flow.text()
+    assert (
+        other.running_indicator.text() == "● Pump Running" and other.remote_indicator.text() == "Remote Mode"
+    )
+    assert other.start_stop_btn.text() == "Stop / Pause" and other.start_stop_btn.isEnabled()
+    assert not other.connect_btn.isEnabled() and not other.conn_note.isHidden()
+    assert other.console_textbox.isHidden() and not other.remote_console.isHidden()
+    assert not other.view_banner.isHidden() and "Lab PC" in other.view_banner.text()
+    # Stop from here: asked first, done there, written in its log with this computer's name.
+    window.output_data[0] = 1
+    other.start_stop_btn.click()
+    assert other.asked[-1] == "Stop the pump?"
+    assert wait_for(qapp, lambda: not run_bit(window))
+    assert "Remote (MacBook): Stop the pump." in console(window)
+    # Parameters: typed here, sent with Apply (no question), applied there.
+    other.flow_entry.setText("0.4")
+    other.view.mark_dirty()
+    assert other.apply_params_btn.text().endswith("(not sent yet)")
+    asked = len(other.asked)
+    other.apply_params_btn.click()
+    assert wait_for(qapp, lambda: window.flow_entry.text() == "0.4")
+    assert wait_for(qapp, lambda: other.apply_params_btn.text() == "Apply Parameters")
+    assert len(other.asked) == asked
+    # Back to this computer: its own boxes and log again.
+    other.view.show_local()
+    assert other.windowTitle() == "Masterflex REGLO Pump Control" and other.connect_btn.isEnabled()
+    assert other.flow_entry.text() == own_flow != "0.4" and not other.console_textbox.isHidden()
+    assert other.status_label.text() == "Status: Disconnected" and other.view_banner.isHidden()
+    assert other.config_data["remote_view"] == ""
+
+
+def test_a_column_run_from_another_computer(viewer, qapp):
+    window, _, tab, other = viewer
+    tab.run.run_id = "C2612"
+    start(tab)
+    window.output_data[0] = 1
+    show_lab_pc(other, qapp)
+    mirror = other.scheduler
+    assert wait_for(qapp, lambda: mirror.run.status == "running" and mirror.run.run_id == "C2612")
+    assert not mirror.active() and mirror._live()  # shown and driven from here, never run here
+    assert not mirror.name_edit.isEnabled() and "Lab PC" in mirror.setup_note.text()
+    tab.clock.t = T0 + 3 * H + 30
+    tab.tick(tab.clock.t)
+    mirror.tick(tab.clock.t)
+    assert not mirror.bar.isHidden() and "Swap due now" in mirror.bar.label.text()
+    assert "warn" in tab.sounds  # (both windows' sounds go to the same list here)
+    mirror.bar.who.setCurrentText("Alex")
+    mirror.bar.start_btn.click()
+    assert other.asked[-1] == "Start the swap?"
+    assert wait_for(qapp, lambda: tab.run.swap is not None and tab.run.swap["who"] == "Alex")
+    assert wait_for(qapp, lambda: mirror.run.swap is not None)
+    mirror.tick(tab.clock.t)
+    assert "Swap in progress" in mirror.bar.label.text() and not mirror.bar.done_btn.isHidden()
+    mirror.bar.done_btn.click()
+    assert wait_for(qapp, lambda: tab.run.swap is None)
+    assert wait_for(qapp, lambda: mirror.run.swap is None)
+    # A note typed in the fraction log, and a pause, from here.
+    assert mirror.edit_log(0, "Notes", "from the MacBook")
+    assert wait_for(qapp, lambda: tab.run.rows[0].get("notes") == "from the MacBook")
+    mirror.start_hold("Tighten a fitting", "BM")
+    assert wait_for(qapp, lambda: tab.run.hold is not None and tab.run.hold["reason"] == "Tighten a fitting")
+    # Nothing is saved, alerted or sent to a pump from the window that only shows the run.
+    assert mirror._alert("run", "test") is False and "column_run_active" not in other.config_data
+    other.view.show_local()
+    assert mirror.mirror is None and mirror.run.status == "setup" and mirror.name_edit.isEnabled()
+
+
+def test_a_window_with_its_own_pump_stays_on_it(viewer, qapp):
+    window, _, _, other = viewer
+    told = []
+    other._tell = lambda title, text: told.append(text)
+    other.connected = True
+    assert not other.view.show(other.view.choices()[0])
+    assert "connected to a pump" in told[0] and not other.view.remote
+    other.connected = False
+
+
+def test_it_opens_on_the_computer_shown_last_time(viewer, qapp):
+    _, _, _, other = viewer
+    choice = other.view.choices()[0]
+    other.config_data["remote_view"] = remote_api.address_key(choice[1], choice[2])
+    assert other.view.restore() and other.view.remote
+    assert wait_for(qapp, lambda: other.view.state is not None)
+    other.view.show_local()
+    other.config_data["remote_view"] = "forgotten-pc:8651"
+    assert not other.view.restore() and other.config_data["remote_view"] == ""
+
+
+def test_switching_to_remote_mode_keeps_a_running_pump_running(remote, qapp, monkeypatch):
+    """Enable Remote on a pump running from its touchscreen takes it over at its own rate."""
+    window, pump, _, client = remote
+    window.input_data = fake_input(status=0b00000011, flow=0.4, unit=1)  # local mode, running
+    window._setup_pending = False
+    window.output_data[6] = 0  # as after connecting to a running pump in 2.4
+    proto.set_bit(window.output_data, proto.DIRECTION_CCW, True)
+    asked = []
+    monkeypatch.setattr(
+        window, "_ask_take_over", lambda flow, ccw, where="": asked.append((flow, ccw)) or False
+    )
+    window.cmd_remote_toggle()
+    assert asked == [("0.4000 mL/min", True)]
+    out = window.output_data
+    assert proto.get_bit(out, proto.RUN) and out[6] == 1 and not proto.get_bit(out, proto.DIRECTION_CCW)
+    assert abs(struct.unpack_from("<f", out, 8)[0] - 0.4) < 1e-6
+    assert proto.get_bit(out, proto.TOGGLE_REMOTE)  # the switch itself (dropped 0.5 s later)
+    assert window.dir_cw_radio.isChecked() and window.flow_entry.text() == "0.4"
+    assert "keeps the pump running at 0.4 mL/min, clockwise" in console(window)
+    # A stopped pump stays stopped: the app's Run is cleared before the switch.
+    proto.set_bit(window.output_data, proto.TOGGLE_REMOTE, False)
+    window.input_data = fake_input(status=0b00000001)
+    proto.set_bit(window.output_data, proto.RUN, True)
+    window.cmd_remote_toggle()
+    assert not proto.get_bit(window.output_data, proto.RUN)
+    # From another computer: it has to say which way the pump turns.
+    proto.set_bit(window.output_data, proto.TOGGLE_REMOTE, False)
+    window.input_data = fake_input(status=0b00000011, flow=0.4, unit=1)
+    reply = ask(qapp, lambda: client.command("pump.remote", on=True))
+    assert not reply["ok"] and "which way" in reply["messages"][0]
+    reply = ask(qapp, lambda: client.command("pump.remote", on=True, ccw=True))
+    assert reply["ok"] and proto.get_bit(window.output_data, proto.DIRECTION_CCW)
+
+
+def test_one_choice_per_pairing(tmp_path):
+    import remote_view
+
     creds = remote_api.Credentials(str(tmp_path / "creds.json"))
-    port = window.remote.server.address[1]
-    win = remote_ui.RemoteWindow({"remote_address": f"127.0.0.1:{port}", "remote_name": "MacBook Air"}, creds)
-    try:
-        win.cmd_connect()
-        assert "isn't paired" in win.conn_label.text() and win.client is None
-        code = window.remote.pairing.open()
-        monkeypatch.setattr(
-            remote_ui.QInputDialog, "getText", lambda *a, **k: (code[:3] + " " + code[3:], True)
-        )
-        win.cmd_pair()  # /pair needs nothing from the window, so it can be asked from its thread
-        assert creds.get("127.0.0.1", port) != ""
-        assert [c["name"] for c in window.remote.paired.list()] == ["MacBook", "MacBook Air"]
-        assert wait_for(qapp, lambda: win.state is not None)
-        assert "Paired MacBook Air for remote access." in console(window)
-    finally:
-        win.close()
+    token = "a" * 43
+    for host in ("100.88.1.2", "lab-pc.tail1234.ts.net", "lab-pc"):
+        creds.set(host, 8651, token, "DESKTOP-1")
+    creds.set("100.90.0.9", 8651, "b" * 43, "BENCH")
+    assert remote_view.choices(creds) == [
+        ("BENCH", "100.90.0.9", 8651, "b" * 43),
+        ("lab-pc", "lab-pc", 8651, token),
+    ]

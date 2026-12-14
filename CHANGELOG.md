@@ -7,6 +7,35 @@ the last, and changes that break existing settings or workflows bump the first.
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-14
+
+One window for every computer: pick which computer's pump it shows.
+
+### Added
+- **Pump** box in the top bar: *This computer*, or a paired computer. Picked, the whole window
+  (Control, Event log, run history, Run, Setup, Calendar, Column log) shows that computer's pump
+  and column run, in the same layout, and its buttons act there. Settings and Notes stay this
+  computer's own. The window opens on the computer it showed last time. *Pair another
+  computer…* in the same box pairs with a code. This replaces the separate Remote window.
+- From another computer: Apply Parameters (all the boxes, unit and mode too), Enable/Disable
+  Remote, Reset volume and batch, Start run, End run, New run, and the Calendar's Move, Drop and
+  Add swap, and notes and bottle masses typed in the Column log. Set-up stays view-only there.
+- The link to the other computer keeps trying by itself (after 1, 2, 3, 5, 10, then every 15 s,
+  and at once after this computer wakes from sleep) and catches up on the log. When nothing has
+  come for 10 s, the readouts fade and an orange banner says how long and why.
+
+### Changed
+- **Enable Remote** never changes what the pump is doing. On a pump running from its touchscreen it
+  asks which way the pump turns, then keeps it running at its own flow rate and unit under the
+  app's control; on a stopped pump it makes sure the app isn't asking it to run first.
+- In Local Mode the app puts the flow unit and direction into what it sends at once (the pump
+  ignores them there). Before, after connecting to a running pump they waited until it stopped,
+  so switching it to Remote Mode meanwhile could stop it, run it far too fast or reverse it.
+- From another computer only Start, Stop, the mode switch, Reset volume and the run steps ask
+  "Are you sure?"; parameters and direction go straight through.
+- The status labels in the top bar are spread across it, in three columns.
+- Other computers get the run and the run history only when they change.
+
 ## [2.4.0] - 2026-12-13
 
 The layout, second round.

@@ -17,7 +17,7 @@
   "monitor_order": ["flow", "vol", "calc_time", "rpm", "batch"],
   "remote_access": "off",
   "remote_port": 8651,
-  "remote_address": "",
+  "remote_view": "",
   "metadata_tokens": {
     "Column Name": "",
     "Material": "",

@@ -1,6 +1,6 @@
 """Masterflex REGLO pump controller: a PyQt6 GUI that drives the pump over EtherNet/IP."""
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 import os
 import sys
@@ -43,6 +43,7 @@ import protocol as proto
 import rail
 import remote_api
 import remote_ui
+import remote_view
 import runlog
 import scheduler_tab
 import settings_location
@@ -72,6 +73,7 @@ import logging
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -250,6 +252,11 @@ def open_path(path):
         subprocess.Popen(["open", path])
     else:
         subprocess.Popen(["xdg-open", path])
+
+
+def _flow_text(st):
+    """The flow rate a status reports, in the pump's own unit."""
+    return f"{st.flow:.4f} {proto.FLOW_UNITS.get(st.unit_code, '')}".strip()
 
 
 class CollapsibleBox(QWidget):
@@ -525,7 +532,7 @@ class SettingsPanel(QWidget):
 
         # Remote tab: other computers watching or controlling this pump over Tailscale (remote_ui.py)
         if getattr(parent, "remote", None) is not None:
-            self.remote_box = remote_ui.RemoteSettingsBox(parent.remote, open_client=parent.cmd_open_remote)
+            self.remote_box = remote_ui.RemoteSettingsBox(parent.remote)
             self.tabview.addTab(self.remote_box, "Remote")
 
         # Alerts tab: the column run's phone alerts (Discord, ntfy, heartbeat), from the Scheduler.
@@ -789,9 +796,9 @@ class MasterflexPumpGUI(QMainWindow):
         # Other computers watching or controlling this pump over Tailscale (Settings > Remote).
         # Made before the window so it keeps the event log from the first line.
         self.remote = remote_ui.RemoteHost(self, APP_DIR, __version__)
+        self.view = remote_view.IDLE  # becomes a RemoteView at the end of setup_ui
         self.setup_ui()
         self.remote.watchers_changed.connect(self.remote_watchers_label.setText)
-        self._remote_window = None
         QTimer.singleShot(0, self.remote.apply_settings)
 
         # Update timer for UI
@@ -876,11 +883,10 @@ class MasterflexPumpGUI(QMainWindow):
         # below); then, on the right, who is watching, the version and Settings.
         self.status_strip = QWidget()
         self.status_grid = QGridLayout(self.status_strip)
-        self.status_grid.setContentsMargins(14, 0, 0, 0)
+        self.status_grid.setContentsMargins(14, 0, 8, 0)
         self.status_grid.setHorizontalSpacing(18)
-        self.status_grid.setVerticalSpacing(0)
-        top_bar_layout.addWidget(self.status_strip, alignment=Qt.AlignmentFlag.AlignVCenter)
-        top_bar_layout.addStretch()
+        self.status_grid.setVerticalSpacing(1)
+        top_bar_layout.addWidget(self.status_strip, 1)  # takes the room, so the labels spread out
         self.top_right = QHBoxLayout()
         top_bar_layout.addLayout(self.top_right)
 
@@ -890,6 +896,13 @@ class MasterflexPumpGUI(QMainWindow):
 
         self.stop_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self.stop_shortcut.activated.connect(self.cmd_stop)
+
+        # While the window shows another computer's pump (remote_view.py): whose, and how the link is.
+        self.view_banner = QLabel()
+        self.view_banner.setTextFormat(Qt.TextFormat.RichText)
+        self.view_banner.setWordWrap(True)
+        self.view_banner.hide()
+        main_layout.addWidget(self.view_banner)
 
         # Problems that need attention now (head open, pump fault, no answer): hidden when all is well.
         self.alarm_banner = QLabel()
@@ -974,14 +987,13 @@ class MasterflexPumpGUI(QMainWindow):
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.setStyleSheet(button_style(MASTERFLEX_ORANGE))
         self.connect_btn.clicked.connect(self.toggle_connection)
-        conn_layout.addWidget(self.connect_btn, 1, 0, 1, 2)
-        # Watch (and control) the pump of another computer's app over Tailscale (remote_ui.py).
-        self.remote_window_btn = QPushButton("Remote…")
-        self.remote_window_btn.setToolTip(
-            "Watch and control the pump that another computer's app is connected to (over Tailscale)"
-        )
-        self.remote_window_btn.clicked.connect(self.cmd_open_remote)
-        conn_layout.addWidget(self.remote_window_btn, 1, 2)
+        conn_layout.addWidget(self.connect_btn, 1, 0, 1, 3)
+        # Shown while the window shows another computer's pump (remote_view.py).
+        self.conn_note = QLabel()
+        self.conn_note.setWordWrap(True)
+        self.conn_note.setStyleSheet("color: #4da3ff;")
+        self.conn_note.hide()
+        conn_layout.addWidget(self.conn_note, 2, 0, 1, 3)
         conn_layout.setColumnStretch(1, 1)
 
         self._section_layouts["control"].addWidget(conn_group)
@@ -1176,6 +1188,11 @@ class MasterflexPumpGUI(QMainWindow):
         self.console_textbox = QTextEdit()
         self.console_textbox.setReadOnly(True)
         events_layout.addWidget(self.console_textbox, 1)
+        # The other computer's event log, in the same place, while the window shows its pump.
+        self.remote_console = QTextEdit()
+        self.remote_console.setReadOnly(True)
+        self.remote_console.hide()
+        events_layout.addWidget(self.remote_console, 1)
         self.log_msg_ui("Ready. Enter Target and Connect.")
 
         right_panel.addWidget(history_box, 1)
@@ -1256,23 +1273,32 @@ class MasterflexPumpGUI(QMainWindow):
         self.remote_indicator.setStyleSheet("color: grey; font-weight: bold;")
         self.tube_indicator = QLabel("Tube: --")
         self.tube_indicator.setStyleSheet("color: grey; font-weight: bold;")
-        # Three short lines in two columns, so they fit beside the buttons, each column as wide as
-        # its longest text (so nothing is cut off when the text changes).
+        # Two lines in three columns, spread across the bar: the link, the pump, the tube. Each
+        # column is at least as wide as its longest text (so nothing is cut off when the text
+        # changes) and shares the rest of the bar with the others.
         columns = (
-            (self.status_label, self.lbl_mon_status, self.tube_indicator),
+            (self.status_label, self.lbl_mon_status),
             (self.running_indicator, self.remote_indicator),
+            (self.tube_indicator,),
         )
-        longest = (("Status: No response from pump", "Tube Code 18 (1.52 mm ID)"), ("● Pump Running",))
+        longest = (
+            ("Status: No response from pump", "Status OK: YES (head open)"),
+            ("● Pump Running", "Remote Mode"),
+            ("Tube Code 18 (1.52 mm ID)",),
+        )
         small = QFont(self.font())
-        small.setPixelSize(11)
+        small.setPixelSize(12)
         bold = QFont(small)
         bold.setBold(True)
+        self.status_grid.setRowStretch(0, 1)
+        self.status_grid.setRowStretch(3, 1)
         for col, (labels, texts) in enumerate(zip(columns, longest, strict=True)):
             width = max(QFontMetrics(bold).horizontalAdvance(t) for t in texts) + 8
             for row, label in enumerate(labels):
                 label.setFont(small)
                 label.setMinimumWidth(width)
-                self.status_grid.addWidget(label, row, col)
+                self.status_grid.addWidget(label, row + 1, col)
+            self.status_grid.setColumnStretch(col, 1)
 
         # Which paired computers are watching this pump right now (remote_ui.py).
         self.remote_watchers_label = QLabel("")
@@ -1289,13 +1315,24 @@ class MasterflexPumpGUI(QMainWindow):
         self.version_btn.clicked.connect(lambda: self.cmd_open_settings(tab="App"))
         self.top_right.insertWidget(1, self.version_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
+        # Which computer's pump the window shows: this one, or a paired one (remote_view.py).
+        self.pc_label = QLabel("Pump:")
+        self.pc_picker = QComboBox()
+        self.pc_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.pc_picker.setToolTip(
+            "Which computer's pump this window shows and controls: this computer's own, or another "
+            "computer's that's paired over Tailscale"
+        )
+        self.top_right.insertWidget(0, self.pc_label, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self.top_right.insertWidget(1, self.pc_picker, alignment=Qt.AlignmentFlag.AlignVCenter)
+
         self.apply_loaded_settings()
         self.log_msg("Application started. Ready to connect.")
 
         # Auto-connect after 2 seconds if IP exists. connect() (not toggle_connection) so that
         # if you already clicked Connect in those 2 seconds, this doesn't disconnect you again.
         if self.ip_entry.text():
-            QTimer.singleShot(2000, self.connect)
+            QTimer.singleShot(2000, self._auto_connect)
         self.update_parameter_visibility()
         self.load_run_logs()
         # To put the old choice back if a change is cancelled:
@@ -1330,6 +1367,24 @@ class MasterflexPumpGUI(QMainWindow):
         self.section_stack.addWidget(self.settings_panel)
         self._section_pages["settings"] = self.settings_panel
         self.open_section("run" if self.scheduler.active() else rail.DEFAULT_SECTION)
+        # Another computer's pump in this window (remote_view.py), as it was last time.
+        self.view = remote_view.RemoteView(
+            self, remote_api.Credentials(os.path.join(APP_DIR, remote_api.CREDENTIALS_FILE))
+        )
+        self.view.fill_picker()
+        self.pc_picker.activated.connect(self.view.picked)
+        for entry in (
+            self.flow_entry,
+            self.volume_entry,
+            self.on_time_entry,
+            self.off_time_entry,
+            self.batch_entry,
+        ):
+            entry.textEdited.connect(self.view.mark_dirty)
+        self.unit_menu.activated.connect(self.view.mark_dirty)
+        self.mode_group.idClicked.connect(self.view.mark_dirty)
+        self.flow_slider.sliderMoved.connect(self.view.mark_dirty)
+        self.view.restore()
         # A dot on Run while a swap is due or a column run's alarm is on.
         self._rail_timer = QTimer(self)
         self._rail_timer.timeout.connect(self._update_rail)
@@ -1445,6 +1500,10 @@ class MasterflexPumpGUI(QMainWindow):
         """Grey out the controls that need the pump while there's no connection, so nothing
         looks like it was sent when it wasn't. (Apply Parameters still works: it checks the
         values, and they're sent when you connect.)"""
+        view = getattr(self, "view", None)
+        if view is not None and view.remote:
+            view.update_controls()
+            return
         for widget in (self.start_stop_btn, self.remote_btn, self.reset_vol_btn, self.reset_batch_btn):
             widget.setEnabled(self.connected)
         tip = "" if self.connected else "Connect to the pump first."
@@ -1458,9 +1517,12 @@ class MasterflexPumpGUI(QMainWindow):
         run_alarm = sched.alarm_text if sched else ""
         if sched is not None:
             self.alarm_silence_btn.setVisible(bool(run_alarm) and run_alarm != sched._alarm_silenced)
-            problem = sched.run.problem() if sched.active() else None
+            problem = sched.run.problem() if sched._live() else None
             self.alarm_resume_btn.setVisible(bool(run_alarm) and problem in ("stopped", "fault", "head"))
-        if run_alarm:
+        view = getattr(self, "view", None)
+        if view is not None and view.remote:
+            text = view.alarm_text(run_alarm)
+        elif run_alarm:
             text = f"⚠ Column run: {run_alarm}"
         elif not self.connected:
             text = ""
@@ -1683,8 +1745,8 @@ class MasterflexPumpGUI(QMainWindow):
         self._closing = True
         if getattr(self, "remote", None) is not None:
             self.remote.close()
-        if self._remote_window is not None:
-            self._remote_window.close()
+        if getattr(self, "view", None) is not None:
+            self.view.link.stop()
         self.save_layout()
         self.save_all_settings()
         self.disconnect(reason="closed")
@@ -1709,19 +1771,6 @@ class MasterflexPumpGUI(QMainWindow):
             for i in range(panel.tabview.count()):
                 if panel.tabview.tabText(i) == tab:
                     panel.tabview.setCurrentIndex(i)
-
-    def cmd_open_remote(self):
-        """The Remote window: this app watching (and controlling) another computer's pump."""
-        if self._remote_window is None:
-            self._remote_window = remote_ui.RemoteWindow(
-                self.config_data,
-                remote_api.Credentials(os.path.join(APP_DIR, remote_api.CREDENTIALS_FILE)),
-                save_config=self.save_all_settings,
-            )
-            self._remote_window.setWindowIcon(self.windowIcon())
-        self._remote_window.show()
-        self._remote_window.raise_()
-        self._remote_window.activateWindow()
 
     # --- Version check and desktop icon (started by main(), both in the background) ------
 
@@ -1998,7 +2047,7 @@ class MasterflexPumpGUI(QMainWindow):
 
     def connect(self):
         """Open the connection in a background thread so the window never freezes."""
-        if self._connecting or self.connected:
+        if self._connecting or self.connected or self.view.remote:
             return
         target = self.ip_entry.text().strip()
         if not target:
@@ -2129,12 +2178,18 @@ class MasterflexPumpGUI(QMainWindow):
         self.flow_entry.setText(f"{value / 100:.2f}")
 
     def cmd_toggle_start_stop(self):
+        if self.view.remote:
+            self.view.start_stop()
+            return
         if self.pump_running or self.dispense.active:
             self.cmd_stop()
         else:
             self.cmd_start()
 
     def cmd_start(self):
+        if self.view.remote:
+            self.view.send("pump.start", sure=("Start the pump?", f"Start {self.view.name}'s pump?"))
+            return
         if not self.connected:
             self.log_error("Not started: connect to the pump first.")
             return
@@ -2177,6 +2232,9 @@ class MasterflexPumpGUI(QMainWindow):
 
     def cmd_stop(self):
         """Stop the pump and any Time/Volume program (the Stop button and the Esc key)."""
+        if self.view.remote:
+            self.view.stop()
+            return
         if not self.connected:
             return
         with self.ctrl_lock:
@@ -2210,8 +2268,172 @@ class MasterflexPumpGUI(QMainWindow):
 
         QTimer.singleShot(500, finish_transition)
 
+    def _auto_connect(self):
+        if not self.view.remote:
+            self.connect()
+
+    def show_start_stop(self, stop):
+        """The big button: Stop / Pause while the pump runs, Start / Run otherwise."""
+        if stop != (self.start_stop_btn.text() == "Stop / Pause"):
+            self.start_stop_btn.setText("Stop / Pause" if stop else "Start / Run")
+            self.start_stop_btn.setStyleSheet(button_style(RED if stop else GREEN, big=True))
+
+    def _reset_readouts(self, status_text, style):
+        self.status_label.setText(status_text)
+        self.status_label.setStyleSheet(style)
+        self.lbl_mon_status.setText("Status OK: -")
+        self.lbl_mon_status.setStyleSheet("font-weight: bold;")
+        self.running_indicator.setText("● Stopped")
+        self.running_indicator.setStyleSheet("color: grey; font-weight: bold;")
+        self.remote_indicator.setText("Local Mode")
+        self.remote_indicator.setStyleSheet("color: grey; font-weight: bold;")
+        self.remote_btn.setText("Enable Remote")
+        self.tube_indicator.setText("Tube: --")
+        self.flow_limits_label.setText("Calibrated Limits:\nMin: -- | Max: --")
+        self.show_start_stop(False)
+        for label, text in (
+            (self.lbl_mon_flow, "Flow Rate\n0.0000"),
+            (self.lbl_mon_vol, "Cum. Volume\n0.0000"),
+            (self.lbl_mon_calctime, "Run Time\n0:00"),
+            (self.lbl_mon_rpm, "RPM (est.)\n0.0"),
+            (self.lbl_mon_batch, "Batch\n0"),
+        ):
+            label.setText(text)
+        self.tiles.setEnabled(True)
+        self.status_strip.setEnabled(True)
+
+    def show_remote_layout(self, name):
+        """The window now shows ``name``'s pump (remote_view.py): the same layout, that computer's
+        readouts, event log and run history; this computer's connection controls rest."""
+        self.setWindowTitle(f"{APP_NAME}: {name}")
+        for widget in (self.ip_entry, self.discover_btn, self.connect_btn):
+            widget.setEnabled(False)
+        self.conn_note.setText(
+            f"This window shows {name}'s pump. To use a pump cabled to this computer, pick "
+            "“This computer” in the Pump box at the top."
+        )
+        self.conn_note.show()
+        self.console_textbox.hide()
+        self.remote_console.clear()
+        self.remote_console.show()
+        for widget in (self.btn_save_selected_logs, self.btn_delete_selected_logs):
+            widget.setEnabled(False)
+        self.run_table.setRowCount(0)
+        self._pump_alarm = ""
+        self._reset_readouts(f"Status: waiting for {name}", "color: grey; font-weight: bold;")
+        self.refresh_alarm()
+
+    def show_local_layout(self):
+        """Back to this computer's own pump."""
+        self.setWindowTitle(APP_NAME)
+        for widget in (self.ip_entry, self.discover_btn, self.connect_btn):
+            widget.setEnabled(True)
+        self.conn_note.hide()
+        self.remote_console.hide()
+        self.remote_console.clear()
+        self.console_textbox.show()
+        for widget in (self.btn_save_selected_logs, self.btn_delete_selected_logs):
+            widget.setEnabled(True)
+        for widget in remote_view.params_widgets(self) + [self.apply_params_btn, self.flow_slider]:
+            widget.setEnabled(True)
+        self.apply_params_btn.setText("Apply Parameters")
+        self.run_table.setRowCount(0)
+        self.load_run_logs()
+        self._pump_alarm = ""
+        self._reset_readouts("Status: Disconnected", "color: red; font-weight: bold;")
+        self.view_banner.hide()
+        self.update_control_states()
+        self.refresh_alarm()
+
+    def _tell(self, title, text):
+        """A message box (tests replace this)."""
+        if QApplication.platformName() == "offscreen":
+            self.log_error(f"{title}: {text}")
+            return
+        QMessageBox.information(self, title, text)
+
+    def pump_status(self):
+        """The pump's latest status, or None while it isn't answering."""
+        if not self.connected or not self.link_ok or len(self.input_data) < proto.INPUT_SIZE:
+            return None
+        return proto.decode_status(self.input_data)
+
     def cmd_remote_toggle(self):
+        """Enable Remote / Disable Remote. Switching never changes what the pump is doing: a
+        running pump is taken over at its own rate (take_over), a stopped one stays stopped."""
+        if self.view.remote:
+            self.view.toggle_remote()
+            return
+        if not self.connected:
+            return
+        st = self.pump_status()
+        if st is None:
+            self.log_error("The pump isn't answering: switch modes once it is.")
+            return
+        if not st.remote:
+            if st.moving:
+                ccw = self._ask_take_over(_flow_text(st), self.dir_ccw_radio.isChecked())
+                if ccw is None:
+                    self.log_msg("Stayed in Local Mode.")
+                    return
+                problem = self.take_over(st, ccw)
+                if problem:
+                    self.log_error(problem)
+                    return
+            else:
+                with self.ctrl_lock:
+                    was_on = proto.get_bit(self.output_data, proto.RUN)
+                    self.dispense.cancel()
+                    proto.set_bit(self.output_data, proto.RUN, False)
+                if was_on:
+                    self.write_output_data()
+        elif self.scheduler.active() and not self._confirm(
+            "Switch to Local Mode?",
+            "A column run is going. In Local Mode the pump follows its own screen: the app can't pause it "
+            "for swaps or start it again after a stop.\n\nSwitch anyway?",
+        ):
+            return
         self._trigger_falling_edge(proto.TOGGLE_REMOTE, "Command: TOGGLE REMOTE CONTROL")
+
+    def _ask_take_over(self, flow_text, ccw, where=""):
+        """Which way the running pump turns, or None to stay in Local Mode (tests replace this)."""
+        return remote_view.ask_take_over(self, flow_text, ccw, where)
+
+    def take_over(self, st, ccw):
+        """Before Enable Remote on a pump that's running from its touchscreen: put its own unit and
+        flow rate, ``ccw`` and Run into the output block, so it keeps going in Remote Mode.
+        Returns "" or why not."""
+        unit = proto.FLOW_UNITS.get(st.unit_code)
+        if unit is None:
+            return f"The pump uses a flow unit the app doesn't know (code {st.unit_code}): switch it at the pump."
+        if not st.flow > 0:
+            return "The pump reports a flow rate of 0: switch it at the pump."
+        with self.ctrl_lock:
+            self.dispense.cancel()
+            self.output_data[4] = proto.CONTINUOUS
+            self.output_data[6] = st.unit_code
+            proto.set_bit(self.output_data, proto.DIRECTION_CCW, ccw)
+            struct.pack_into("<f", self.output_data, 8, st.flow)
+            proto.set_bit(self.output_data, proto.RUN, True)
+            self._setup_pending = False
+        self.unit_menu.blockSignals(True)
+        self.unit_menu.setCurrentText(unit)
+        self.unit_menu.blockSignals(False)
+        self._unit_text = unit
+        for radio in (self.dir_cw_radio, self.dir_ccw_radio):
+            radio.blockSignals(True)
+        (self.dir_ccw_radio if ccw else self.dir_cw_radio).setChecked(True)
+        for radio in (self.dir_cw_radio, self.dir_ccw_radio):
+            radio.blockSignals(False)
+        self._direction_ccw = ccw
+        self.mode_radio0.setChecked(True)
+        self._mode_id = 0
+        self.flow_entry.setText(f"{st.flow:g}")
+        self.update_parameter_visibility()
+        self.write_output_data()
+        way = "counter-clockwise" if ccw else "clockwise"
+        self.log_msg(f"Remote Mode: the app keeps the pump running at {st.flow:g} {unit}, {way}.")
+        return ""
 
     def cmd_reset_cumulative(self):
         self._trigger_falling_edge(proto.CLEAR_VOLUME, "Command: RESET CUMULATIVE VOL")
@@ -2219,6 +2441,9 @@ class MasterflexPumpGUI(QMainWindow):
     def cmd_reset_vol(self):
         """The tile's Reset button: asks first, and not during a run (the run's logged volume
         is counted from the pump's counter, so resetting it mid-run would make that wrong)."""
+        if self.view.remote:
+            self.view.reset_volume()
+            return
         busy = self.busy_reason()
         if busy:
             self.log_error(f"Volume not reset. {busy} Stop it first, then reset the volume.")
@@ -2228,6 +2453,9 @@ class MasterflexPumpGUI(QMainWindow):
         self.cmd_reset_cumulative()
 
     def cmd_reset_batch(self):
+        if self.view.remote:
+            self.view.reset_batch()
+            return
         with self.ctrl_lock:
             if not self.dispense.active:
                 self.dispense.cancel()  # show the drive's own count again
@@ -2273,6 +2501,9 @@ class MasterflexPumpGUI(QMainWindow):
 
     def cmd_apply_params(self):
         """Send the parameters to the pump. Returns them as a dict, or None if they're invalid."""
+        if self.view.remote:
+            self.view.apply_params()
+            return None
         params = self._read_parameters()
         if params is None:
             return None
@@ -2482,6 +2713,9 @@ class MasterflexPumpGUI(QMainWindow):
 
     def cmd_update_direction(self):
         ccw = self.dir_ccw_radio.isChecked()
+        if self.view.remote:
+            self.view.set_direction(ccw)
+            return
         if not self.busy_change_ok("direction"):
             self.dir_ccw_radio.blockSignals(True)
             (self.dir_cw_radio if ccw else self.dir_ccw_radio).setChecked(True)  # put it back
@@ -2494,6 +2728,11 @@ class MasterflexPumpGUI(QMainWindow):
         self.write_output_data()
 
     def cmd_update_unit(self, choice):
+        if getattr(self, "view", None) is not None and self.view.remote:
+            self._unit_text = choice  # sent with Apply Parameters
+            self.update_parameter_visibility()
+            self.update_est_time()
+            return
         previous = getattr(self, "_unit_text", choice)
         if choice != previous and not self.busy_change_ok("flow unit"):
             self.unit_menu.blockSignals(True)
@@ -2639,12 +2878,15 @@ class MasterflexPumpGUI(QMainWindow):
         """Comms thread, after connecting: put the flow unit and direction the screen shows into
         the output block, so the pump gets them with the next write. (Before this fix they were
         only sent when you changed them, so after a start the pump got unit code 0 and
-        clockwise whatever the screen said.) A pump that's already pumping (started from its
-        touchscreen) isn't rescaled or reversed under way: this waits until it stops."""
+        clockwise whatever the screen said.) A pump that's pumping in remote mode isn't rescaled
+        or reversed under way: this waits until it stops. In local mode the pump ignores the
+        block, so they go in at once; otherwise switching it to Remote Mode later would hand it
+        "L/S, clockwise" (Enable Remote also takes over a running pump: see take_over)."""
         with self.ctrl_lock:
             if not self._setup_pending:
                 return
-            if proto.decode_status(self.input_data).moving:
+            st = proto.decode_status(self.input_data)
+            if st.moving and st.remote:
                 tell = not self._setup_waiting_told
                 self._setup_waiting_told = True
             else:
@@ -2719,10 +2961,7 @@ class MasterflexPumpGUI(QMainWindow):
         if max_flow > min_flow:
             self._flow_limits = (min_flow, max_flow)
 
-        stop = is_running or dispense_running or self.dispense.active
-        if stop != (self.start_stop_btn.text() == "Stop / Pause"):
-            self.start_stop_btn.setText("Stop / Pause" if stop else "Start / Run")
-            self.start_stop_btn.setStyleSheet(button_style(RED if stop else GREEN, big=True))
+        self.show_start_stop(is_running or dispense_running or self.dispense.active)
 
         if is_running or dispense_running:
             self.pump_running = True

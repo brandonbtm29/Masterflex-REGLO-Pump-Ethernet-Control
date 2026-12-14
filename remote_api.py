@@ -55,6 +55,7 @@ CREDENTIALS_FILE = "remote_credentials.json"
 ACCESS_MODES = ("off", "watch", "control")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{32,128}")
 _HOST = re.compile(r"[A-Za-z0-9._-]{1,253}")
+_KEY = re.compile(r"[^0-9a-f]")
 
 
 class RemoteError(Exception):
@@ -150,6 +151,14 @@ def split_address(text, default_port=DEFAULT_PORT):
 
 def address_key(host, port):
     return f"{host.lower()}:{port}"
+
+
+def is_ip(host):
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 # --- files ----------------------------------------------------------------------------------------
@@ -269,6 +278,13 @@ class Credentials:
     def __init__(self, path):
         self.path = path
 
+    def servers(self):
+        """{"host:port": {"token", "computer"}} for every pump computer paired with."""
+        servers = _read_json(self.path).get("servers")
+        if not isinstance(servers, dict):
+            return {}
+        return {k: v for k, v in servers.items() if isinstance(k, str) and isinstance(v, dict)}
+
     def get(self, host, port):
         item = (_read_json(self.path).get("servers") or {}).get(address_key(host, port))
         return item.get("token", "") if isinstance(item, dict) else ""
@@ -371,9 +387,12 @@ class _Handler(BaseHTTPRequestHandler):
             since = int((query.get("since") or ["0"])[0])
         except ValueError:
             since = 0
+        # What the other computer already has (remote_view.py): the run and the run history are
+        # sent again only when they changed.
+        known = {key: _KEY.sub("", (query.get(key) or [""])[0])[:32] for key in ("run", "hist")}
         app = self.server.app
         try:
-            state = app.get_state(since)
+            state = app.get_state(since, known)
         except Exception as e:  # the window didn't answer in time, or it's closing
             self._refuse(HTTPStatus.SERVICE_UNAVAILABLE, f"The pump's computer didn't answer ({e}).")
             return
@@ -435,8 +454,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class Server:
-    """The HTTP side on the pump's computer. ``get_state(since)`` and ``run_command(who, command,
-    args)`` come from the window (they run on its thread); ``access()`` says "watch" or "control"."""
+    """The HTTP side on the pump's computer. ``get_state(since, known)`` and ``run_command(who,
+    command, args)`` come from the window (they run on its thread); ``access()`` says "watch" or "control"."""
 
     def __init__(self, paired, pairing, get_state, run_command, access, computer="", event=None):
         self.paired = paired
@@ -528,8 +547,9 @@ class Client:
         self.token = token
         return token, clean_name(reply.get("computer", ""))
 
-    def state(self, since=0):
-        return self._ask("GET", f"/state?since={int(since)}")
+    def state(self, since=0, run="", hist=""):
+        query = urllib.parse.urlencode({"since": int(since), "run": run or "", "hist": hist or ""})
+        return self._ask("GET", f"/state?{query}")
 
     def command(self, command, **args):
         return self._ask("POST", "/command", {"command": command, "args": args})

@@ -8,56 +8,40 @@ On the pump's computer:
 - ``RemoteSettingsBox`` is the Settings > Remote tab: who may watch or control, Pair a computer,
   the paired computers.
 
-On the other computer:
-- ``RemoteWindow`` connects to the pump's computer, shows its pump, its column run and its log,
-  and sends commands after asking "Are you sure?" for anything that changes what the pump does.
+On the other computer, the main window itself shows the pump's computer (remote_view.py): pick it
+in the Pump box at the top.
 """
 
 import collections
-import html
+import hashlib
+import json
 import os
 import platform
 import threading
 import time
 
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QDoubleValidator
 from PyQt6.QtWidgets import (
-    QAbstractItemView,
-    QButtonGroup,
     QComboBox,
     QDialog,
-    QFrame,
-    QGridLayout,
-    QGroupBox,
     QHBoxLayout,
-    QHeaderView,
-    QInputDialog,
     QLabel,
-    QLineEdit,
     QListWidget,
-    QMessageBox,
-    QPlainTextEdit,
     QPushButton,
-    QRadioButton,
-    QSplitter,
-    QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 import protocol as proto
 import remote_api
+import remote_view
 import scheduler_tab
 
 LOG_KEPT = 500  # event-log lines the pump's computer keeps for other computers
-LOG_SHOWN = 500
+HISTORY_SENT = 200  # run-history rows sent to another computer
 STATE_TIMEOUT_S = 5.0
 COMMAND_TIMEOUT_S = 20.0  # Apply stops and restarts the pump, which takes a moment
-POLL_MS = 1000
 RETRY_LISTEN_MS = 30000  # try again this often while Tailscale isn't up
-STALE_S = 5.0  # the other computer's screen is called out of date after this long
 ACCESS_LABELS = {
     "off": "Off",
     "watch": "Other computers can watch",
@@ -67,7 +51,18 @@ COMMANDS = {
     "pump.start": "Start the pump",
     "pump.stop": "Stop the pump",
     "pump.flow": "Set the flow rate",
+    "pump.params": "Apply the parameters",
     "pump.direction": "Set the direction",
+    "pump.remote": "Switch the pump's mode",
+    "pump.reset_volume": "Reset the volume",
+    "pump.reset_batch": "Reset the batch",
+    "run.start": "Start the column run",
+    "run.end": "End the column run",
+    "run.new_setup": "Set up a new column run",
+    "run.move_swap": "Move a swap",
+    "run.drop_swap": "Drop a swap",
+    "run.add_swap": "Add a swap",
+    "run.log_edit": "Edit the fraction log",
     "run.start_swap": "Start the swap",
     "run.done": "Swap done",
     "run.cancel_swap": "Cancel the swap",
@@ -79,14 +74,6 @@ COMMANDS = {
     "alarm.silence": "Silence the alarm",
 }
 MAX_MASS_G = 100000.0
-ALARM_STYLE = (
-    "QLabel { background-color: #dc3545; color: white; font-weight: bold; border-radius: 4px; "
-    "padding: 6px 10px; }"
-)
-BAR_STYLE = "QFrame#remoteBar { background-color: #5a3a10; border: 2px solid #e67e22; border-radius: 6px; }"
-BAR_DUE_STYLE = (
-    "QFrame#remoteBar { background-color: #7a1f1f; border: 2px solid #ff6b6b; border-radius: 6px; }"
-)
 
 
 class CommandError(Exception):
@@ -97,37 +84,31 @@ class CommandError(Exception):
 
 
 def _shown(widget):
-    return widget is not None and not widget.isHidden()
+    return not widget.isHidden()
 
 
-def _table_rows(table):
-    rows = []
-    for r in range(table.rowCount()):
-        cells = []
-        for c in range(table.columnCount()):
-            item = table.item(r, c)
-            cells.append(item.text() if item else "")
-        rows.append(cells)
-    return rows
+def _key(data):
+    """A short fingerprint of ``data``: the other computer sends it back, so unchanged parts
+    aren't sent again."""
+    body = json.dumps(data, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
 
 
-def _headers(table):
-    return [
-        table.horizontalHeaderItem(c).text() if table.horizontalHeaderItem(c) else ""
-        for c in range(table.columnCount())
-    ]
-
-
-def snapshot(gui, log_lines, version=""):
-    """What the pump's computer shows, as plain data (built on the window's thread)."""
+def snapshot(gui, log_lines, version="", known=None):
+    """What the pump's computer shows, as plain data (built on the window's thread). ``known``:
+    the run and history fingerprints the other computer already has."""
+    known = known or {}
+    st = gui.pump_status()
+    flow_limits = getattr(gui, "_flow_limits", None)
     pump = {
         "connected": bool(gui.connected),
         "link_ok": bool(gui.link_ok),
         "status": gui.status_label.text(),
         "running_text": gui.running_indicator.text(),
         "running": bool(gui.pump_running),
+        "moving": bool(st and st.moving),
+        "remote": bool(st and st.remote) if st else gui.remote_indicator.text() == "Remote Mode",
         "mode": gui.remote_indicator.text(),
-        "remote": gui.remote_indicator.text() == "Remote Mode",
         "health": gui.lbl_mon_status.text(),
         "tube": gui.tube_indicator.text(),
         "tiles": [
@@ -141,11 +122,18 @@ def snapshot(gui, log_lines, version=""):
             )
         ],
         "alarm": gui.alarm_banner.text() if _shown(gui.alarm_banner) else "",
+        "pump_alarm": gui._pump_alarm,
+        "start_stop": gui.start_stop_btn.text(),
+        "flow_text": f"{st.flow:.4f} {proto.FLOW_UNITS.get(st.unit_code, '')}".strip() if st else "",
+        "limits_text": gui.flow_limits_label.text(),
+        "flow_range": list(flow_limits) if flow_limits else None,
+        "busy": gui.busy_reason(),
+        "params": remote_view.params_now(gui),
+        # 2.4 names, for a 2.4 copy that's still looking
         "flow_box": gui.flow_entry.text(),
         "unit": gui.unit_menu.currentText(),
         "ccw": gui.dir_ccw_radio.isChecked(),
         "limits": gui.flow_limits_label.text().replace("\n", " "),
-        "busy": gui.busy_reason(),
         "program": gui.mode_group.checkedId(),
     }
     return {
@@ -154,56 +142,55 @@ def snapshot(gui, log_lines, version=""):
         "computer": remote_api.clean_name(platform.node()),
         "time": time.time(),
         "pump": pump,
-        "run": _run_snapshot(gui.scheduler),
+        "run": _run_state(gui.scheduler, known.get("run", "")),
+        "history": _history_state(gui, known.get("hist", "")),
         "log": log_lines,
     }
 
 
-def _run_snapshot(sched):
-    if not sched.isVisible():  # the Run page is kept up to date only while it's on screen
-        sched.refresh(light=True)
+LIGHT = ("last_seen", "last_counter", "last_running")  # change every reading: always sent
+
+
+def _run_state(sched, known=""):
+    """The column run as the other computer's Scheduler pages need it: the run itself (only when
+    it changed since ``known``) and what the pump's computer works out as it watches."""
     run = sched.run
-    bar = sched.bar
-    bar_data = None
-    if _shown(bar):
-        bottles = []
-        if _shown(bar.bottles) and bar._bottle_columns:
-            bottles = [[cid, label] for cid, label in bar._bottle_columns]
-        bar_data = {
-            "html": bar.label.text(),
-            "due": sched._bar_state == "due",
-            "state": sched._bar_state or "",
-            "start": _shown(bar.start_btn),
-            "done": _shown(bar.done_btn),
-            "done_text": bar.done_btn.text(),
-            "cancel": _shown(bar.cancel_btn),
-            "who": _shown(bar.who),
-            "bottles": bottles,
-        }
-    return {
-        "name": run.name,
-        "status": run.status,
+    data = run.to_dict()
+    light = {k: data.pop(k, None) for k in LIGHT}
+    events = [[t, text] for t, text in run.events[-scheduler_tab.MAX_EVENTS_SHOWN :]]
+    key = _key([data, events])
+    out = {
+        "key": key,
+        "light": light,
+        "problem": list(run._problem) if run._problem else None,
+        "stopped_since": run._stopped_since,
         "active": sched.active(),
-        "status_html": sched.status_label.text(),
-        "next_html": sched.next_label.text(),
-        "bar": bar_data,
-        "swap": bool(run.swap),
-        "hold": bool(run.hold),
-        "headers": _headers(sched.now_table),
-        "rows": _table_rows(sched.now_table),
-        "events": [sched.events_list.item(i).text() for i in range(min(sched.events_list.count(), 60))],
+        "read_only": bool(getattr(run, "read_only", False)),
         "alarm": sched.alarm_text,
         "silenced": bool(sched.alarm_text) and sched.alarm_text == sched._alarm_silenced,
-        "can": {
-            "swap_now": sched.swap_now_btn.isEnabled() and _shown(sched.swap_now_btn),
-            "hold": sched.hold_btn.isEnabled(),
-            "resume": _shown(sched.resume_btn),
-            "silence": _shown(sched.silence_btn),
-        },
         "who_items": sched._who_items(),
         "who_last": sched._config().get("column_run_last_who", ""),
-        "hold_reasons": list(scheduler_tab.HOLD_REASONS),
     }
+    if key != known:
+        out["dict"] = data
+        out["events"] = events
+    return out
+
+
+def _history_state(gui, known=""):
+    """The newest rows of the run history, with whether each is in run_log.csv."""
+    rows = []
+    table = gui.run_table
+    for i in range(min(table.rowCount(), HISTORY_SENT)):
+        item = table.item(i, 0)
+        rows.append(
+            [item.data(Qt.ItemDataRole.UserRole) or {}, item.data(Qt.ItemDataRole.UserRole + 1) or "no"]
+        )
+    rev = _key(rows)
+    out = {"rev": rev, "count": table.rowCount()}
+    if rev != known:
+        out["rows"] = rows
+    return out
 
 
 def _number(args, key, low=None, high=None):
@@ -223,6 +210,81 @@ def _who(args):
     return remote_api.clean_name(who) if who else ""
 
 
+def _text(args, key, limit=80):
+    return " ".join(str(args.get(key) or "").split())[:limit]
+
+
+def _params(gui, args):
+    """pump.params: the Parameters boxes as another computer sent them, then Apply."""
+    unit = str(args.get("unit") or gui.unit_menu.currentText())
+    if gui.unit_menu.findText(unit) < 0:
+        raise CommandError(f"Unknown flow unit: {unit}.")
+    try:
+        program = int(args.get("program", gui.mode_group.checkedId()))
+    except (TypeError, ValueError):
+        raise CommandError("Unknown mode.") from None
+    if program not in (0, 1, 2):
+        raise CommandError("Unknown mode.")
+    changes = []
+    if unit != gui.unit_menu.currentText():
+        changes.append("flow unit")
+    if program != gui.mode_group.checkedId():
+        changes.append("mode")
+    if changes:
+        busy = gui.busy_reason()
+        if busy:
+            raise CommandError(f"The {' and '.join(changes)} weren't changed: {busy} Stop it first.")
+    for key, entry in (
+        ("flow", gui.flow_entry),
+        ("volume", gui.volume_entry),
+        ("on_time", gui.on_time_entry),
+        ("off_time", gui.off_time_entry),
+        ("batch", gui.batch_entry),
+    ):
+        if key in args:
+            entry.setText(_text(args, key, 20))
+    if unit != gui.unit_menu.currentText():
+        gui.unit_menu.setCurrentText(unit)  # runs cmd_update_unit
+    if program != gui.mode_group.checkedId():
+        gui.mode_group.button(program).setChecked(True)
+        gui.cmd_update_mode()
+    if "ccw" in args and bool(args["ccw"]) != gui.dir_ccw_radio.isChecked():
+        _direction(gui, bool(args["ccw"]))
+    return gui.cmd_apply_params() is not None
+
+
+def _direction(gui, ccw):
+    if ccw == gui.dir_ccw_radio.isChecked():
+        return True
+    busy = gui.busy_reason()
+    if busy:
+        raise CommandError(f"Direction not changed: {busy} Stop it first.")
+    (gui.dir_ccw_radio if ccw else gui.dir_cw_radio).setChecked(True)  # runs cmd_update_direction
+    return gui.dir_ccw_radio.isChecked() == ccw
+
+
+def _mode_switch(gui, args):
+    """pump.remote: Enable / Disable Remote, without changing what the pump is doing."""
+    st = gui.pump_status()
+    if st is None:
+        raise CommandError("The pump isn't answering.")
+    on = bool(args.get("on"))
+    if on == st.remote:
+        return True
+    if on and st.moving:
+        if "ccw" not in args:
+            raise CommandError("The pump is running: say which way it turns before switching.")
+        problem = gui.take_over(st, bool(args["ccw"]))
+        if problem:
+            raise CommandError(problem)
+    elif on:
+        with gui.ctrl_lock:
+            gui.dispense.cancel()
+            proto.set_bit(gui.output_data, proto.RUN, False)
+    gui._trigger_falling_edge(proto.TOGGLE_REMOTE, "Command: TOGGLE REMOTE CONTROL")
+    return True
+
+
 def _do(gui, sched, command, args):
     """Do one command with the window's own methods. Returns True if it did what was asked."""
     run = sched.run
@@ -240,21 +302,50 @@ def _do(gui, sched, command, args):
             raise CommandError("The flow rate must be above 0.")
         gui.flow_entry.setText(f"{flow:g}")
         return gui.cmd_apply_params() is not None
+    if command == "pump.params":
+        return _params(gui, args)
     if command == "pump.direction":
-        ccw = bool(args.get("ccw"))
-        if ccw == gui.dir_ccw_radio.isChecked():
-            return True
+        return _direction(gui, bool(args.get("ccw")))
+    if command == "pump.remote":
+        return _mode_switch(gui, args)
+    if command == "pump.reset_volume":
         busy = gui.busy_reason()
         if busy:
-            raise CommandError(f"Direction not changed: {busy} Stop it first.")
-        (gui.dir_ccw_radio if ccw else gui.dir_cw_radio).setChecked(True)  # runs cmd_update_direction
-        return gui.dir_ccw_radio.isChecked() == ccw
+            raise CommandError(f"Volume not reset: {busy} Stop it first.")
+        gui.cmd_reset_cumulative()
+        return True
+    if command == "pump.reset_batch":
+        gui.cmd_reset_batch()
+        return True
+    if command == "alarm.silence":
+        sched.silence()
+        return True
+    if command == "run.start":
+        t0 = None if args.get("t0") in (None, "") else _number(args, "t0", 0.0, 1e11)
+        bottles = args.get("bottles") if isinstance(args.get("bottles"), dict) else None
+        if bottles is not None:
+            bottles = {
+                str(k): (None if v in (None, "") else _number({"m": v}, "m", 0.0, MAX_MASS_G))
+                for k, v in bottles.items()
+            }
+        problem = sched.begin_run(t0, _who(args), bottles)
+        if problem:
+            raise CommandError(problem)
+        return True
+    if command == "run.new_setup":
+        if run.status != "ended":
+            raise CommandError("The last run hasn't ended.")
+        sched.new_setup()
+        return True
     if (
         command.startswith("run.")
         and not sched.active()
         and command not in ("run.save_bottles", "run.skip_bottles")
     ):
         raise CommandError("No column run is going on the pump's computer.")
+    if command == "run.end":
+        sched.end_run()
+        return run.status == "ended"
     if command == "run.start_swap":
         if run.swap or run.hold:
             raise CommandError("A swap or a pause is already going.")
@@ -271,7 +362,7 @@ def _do(gui, sched, command, args):
         sched.cancel_swap()
         return not run.swap
     if command == "run.hold":
-        reason = " ".join(str(args.get("reason") or "").split())[:80]
+        reason = _text(args, "reason")
         if not reason:
             raise CommandError("Say what the pause is for.")
         sched.start_hold(reason, _who(args))
@@ -305,9 +396,31 @@ def _do(gui, sched, command, args):
             raise CommandError("No bottle masses are waiting.")
         sched.skip_bottles()
         return not run.weigh
-    if command == "alarm.silence":
-        sched.silence()
-        return True
+    if command == "run.move_swap":
+        columns = [str(c) for c in args.get("columns") or []]
+        if not columns:
+            raise CommandError("No columns sent.")
+        return sched.move_hours(columns, _number(args, "old_h", -1e6, 1e6), _number(args, "new_h", -1e6, 1e6))
+    if command == "run.drop_swap":
+        pairs = args.get("changes")
+        if not isinstance(pairs, list) or not pairs:
+            raise CommandError("No swap sent.")
+        try:
+            pairs = [(str(c), int(f)) for c, f in pairs]
+        except (TypeError, ValueError):
+            raise CommandError("No swap sent.") from None
+        return sched.drop_fractions(pairs)
+    if command == "run.add_swap":
+        columns = [str(c) for c in args.get("columns") or []]
+        if not columns:
+            raise CommandError("No columns sent.")
+        return sched.add_swap(_number(args, "epoch", 0.0, 1e11), columns)
+    if command == "run.log_edit":
+        try:
+            index = int(args.get("index"))
+        except (TypeError, ValueError):
+            raise CommandError("No row sent.") from None
+        return sched.edit_log(index, str(args.get("key") or ""), str(args.get("text") or "")[:500])
     raise CommandError(f"Unknown command: {command}.")
 
 
@@ -479,11 +592,21 @@ class RemoteHost(QObject):
         finally:
             job["done"].set()
 
-    def get_state(self, since):
-        return self._call(lambda: snapshot(self.gui, self.log_since(since), self.version), STATE_TIMEOUT_S)
+    def _check_showing_own(self):
+        view = getattr(self.gui, "view", None)
+        if view is not None and view.remote:
+            raise RuntimeError(f"it's showing {view.name}'s pump at the moment, not its own")
+
+    def get_state(self, since, known=None):
+        def work():
+            self._check_showing_own()
+            return snapshot(self.gui, self.log_since(since), self.version, known)
+
+        return self._call(work, STATE_TIMEOUT_S)
 
     def run_command(self, who, command, args):
         def work():
+            self._check_showing_own()
             sink = []
             self._sink = sink
             self.gui.scheduler.remote_sink = sink
@@ -511,8 +634,8 @@ class PairCodeDialog(QDialog):
         self.code_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(
             QLabel(
-                "On the other computer, open the app, press <b>Remote…</b>, type this computer's Tailscale "
-                "name and press <b>Pair…</b>, then type this code:"
+                "On the other computer, open the app, pick <b>Pair another computer…</b> in the Pump box at "
+                "the top, type this computer's Tailscale name, then this code:"
             )
         )
         layout.addWidget(self.code_label)
@@ -553,7 +676,7 @@ class PairCodeDialog(QDialog):
 class RemoteSettingsBox(QWidget):
     """Settings > Remote."""
 
-    def __init__(self, host, open_client=None, parent=None):
+    def __init__(self, host, parent=None):
         super().__init__(parent)
         self.host = host
         layout = QVBoxLayout(self)
@@ -590,11 +713,12 @@ class RemoteSettingsBox(QWidget):
         self.paired = QListWidget()
         self.paired.setMaximumHeight(110)
         layout.addWidget(self.paired)
-        if open_client is not None:
-            other = QPushButton("Watch another computer's pump…")
-            other.setToolTip("Connect this app to the app on the computer that's cabled to the pump")
-            other.clicked.connect(open_client)
-            layout.addWidget(other)
+        other = QLabel(
+            "To watch or control another computer's pump from here, pick that computer in the <b>Pump</b> "
+            "box at the top of the window (pair it there first)."
+        )
+        other.setWordWrap(True)
+        layout.addWidget(other)
         note = QLabel(
             "Only computers on your tailnet can connect, and only after pairing with a code shown here. "
             "Every remote action is written in this computer's event log."
@@ -625,616 +749,3 @@ class RemoteSettingsBox(QWidget):
             return
         self.host.paired.remove(item.data(Qt.ItemDataRole.UserRole))
         self.fill()
-
-
-# --- the other computer ------------------------------------------------------------------------
-
-
-class _ClientSignals(QObject):
-    state = pyqtSignal(object, int)
-    failed = pyqtSignal(str, object, int)
-    command_done = pyqtSignal(str, object, str)
-
-
-def _rich(label):
-    label.setTextFormat(Qt.TextFormat.RichText)
-    label.setWordWrap(True)
-    return label
-
-
-class RemoteWindow(QWidget):
-    """Watch (and control) the pump of another computer's app."""
-
-    def __init__(self, config, credentials, save_config=None, parent=None, make_client=None):
-        super().__init__(parent, Qt.WindowType.Window)
-        self.setWindowTitle("Masterflex Pump: Remote")
-        self.resize(980, 760)
-        self.config = config
-        self.credentials = credentials
-        self.save_config = save_config or (lambda: None)
-        self.make_client = make_client or remote_api.Client
-        self.client = None
-        self.state = None
-        self._since = 0
-        self._generation = 0
-        self._busy = False
-        self._last_ok = 0.0
-        self._bottle_edits = {}
-        self._bottle_key = None
-        self.signals = _ClientSignals()
-        self.signals.state.connect(self._on_state)
-        self.signals.failed.connect(self._on_failed)
-        self.signals.command_done.connect(self._on_command_done)
-        self._build()
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.poll)
-        self._show_state(None)
-
-    # layout
-    def _build(self):
-        outer = QVBoxLayout(self)
-        top = QHBoxLayout()
-        top.addWidget(QLabel("Pump's computer:"))
-        self.address = QLineEdit(self.config.get("remote_address", ""))
-        self.address.setPlaceholderText("Tailscale name, e.g. lab-pc")
-        self.address.returnPressed.connect(self.cmd_connect)
-        top.addWidget(self.address, 1)
-        self.connect_btn = QPushButton("Connect")
-        self.connect_btn.clicked.connect(self.cmd_toggle)
-        top.addWidget(self.connect_btn)
-        self.pair_btn = QPushButton("Pair…")
-        self.pair_btn.setToolTip(
-            "Type the code shown on the pump's computer (Settings > Remote > Pair a computer)"
-        )
-        self.pair_btn.clicked.connect(self.cmd_pair)
-        top.addWidget(self.pair_btn)
-        outer.addLayout(top)
-        self.conn_label = QLabel()
-        self.conn_label.setWordWrap(True)
-        outer.addWidget(self.conn_label)
-        self.alarm = QLabel()
-        self.alarm.setStyleSheet(ALARM_STYLE)
-        self.alarm.setWordWrap(True)
-        self.alarm.hide()
-        outer.addWidget(self.alarm)
-
-        # the swap bar
-        self.bar = QFrame()
-        self.bar.setObjectName("remoteBar")
-        self.bar.setStyleSheet(BAR_STYLE)
-        bar_layout = QVBoxLayout(self.bar)
-        bar_row = QHBoxLayout()
-        self.bar_label = _rich(QLabel())
-        bar_row.addWidget(self.bar_label, 1)
-        self.who = QComboBox()
-        self.who.setEditable(True)
-        self.who.setMinimumWidth(110)
-        self.who.lineEdit().setPlaceholderText("Your name")
-        bar_row.addWidget(self.who)
-        self.start_swap_btn = QPushButton("Start swap")
-        self.start_swap_btn.clicked.connect(self.cmd_start_swap)
-        bar_row.addWidget(self.start_swap_btn)
-        self.done_btn = QPushButton("Done")
-        self.done_btn.clicked.connect(self.cmd_done)
-        bar_row.addWidget(self.done_btn)
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.clicked.connect(self.cmd_cancel_swap)
-        bar_row.addWidget(self.cancel_btn)
-        bar_layout.addLayout(bar_row)
-        self.bottles = QWidget()
-        self.bottle_grid = QGridLayout(self.bottles)
-        self.bottle_grid.setContentsMargins(0, 0, 0, 0)
-        self.save_bottles_btn = QPushButton("Save masses")
-        self.save_bottles_btn.clicked.connect(self.cmd_save_bottles)
-        self.skip_bottles_btn = QPushButton("Skip")
-        self.skip_bottles_btn.clicked.connect(self.cmd_skip_bottles)
-        bar_layout.addWidget(self.bottles)
-        outer.addWidget(self.bar)
-
-        split = QSplitter(Qt.Orientation.Vertical)
-        split.setChildrenCollapsible(False)
-        outer.addWidget(split, 1)
-
-        upper = QWidget()
-        upper_layout = QHBoxLayout(upper)
-        upper_layout.setContentsMargins(0, 0, 0, 0)
-        # the pump
-        pump_box = QGroupBox("Pump")
-        pump = QGridLayout(pump_box)
-        self.pump_status = QLabel()
-        self.pump_status.setWordWrap(True)
-        pump.addWidget(self.pump_status, 0, 0, 1, 5)
-        self.tiles = []
-        for i in range(5):
-            tile = QLabel("—")
-            tile.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            tile.setFrameShape(QFrame.Shape.StyledPanel)
-            tile.setMinimumHeight(48)
-            pump.addWidget(tile, 1, i)
-            self.tiles.append(tile)
-        self.start_btn = QPushButton("Start")
-        self.start_btn.setStyleSheet(
-            "QPushButton { background-color: #28a745; color: white; font-weight: bold; }"
-        )
-        self.start_btn.clicked.connect(lambda: self.cmd_pump("pump.start", "Start the pump"))
-        pump.addWidget(self.start_btn, 2, 0)
-        self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setStyleSheet(
-            "QPushButton { background-color: #dc3545; color: white; font-weight: bold; }"
-        )
-        self.stop_btn.clicked.connect(lambda: self.cmd_pump("pump.stop", "Stop the pump"))
-        pump.addWidget(self.stop_btn, 2, 1)
-        self.flow = QLineEdit()
-        validator = QDoubleValidator(0.0, 1e6, 4, self.flow)
-        validator.setNotation(QDoubleValidator.Notation.StandardNotation)
-        self.flow.setValidator(validator)
-        self.flow.setPlaceholderText("flow")
-        pump.addWidget(self.flow, 2, 2)
-        self.flow_btn = QPushButton("Set flow")
-        self.flow_btn.clicked.connect(self.cmd_flow)
-        pump.addWidget(self.flow_btn, 2, 3)
-        self.flow_unit = QLabel()
-        pump.addWidget(self.flow_unit, 2, 4)
-        self.dir_group = QButtonGroup(self)
-        self.cw = QRadioButton("Clockwise")
-        self.ccw = QRadioButton("Counter-clockwise")
-        self.dir_group.addButton(self.cw)
-        self.dir_group.addButton(self.ccw)
-        pump.addWidget(self.cw, 3, 0)
-        pump.addWidget(self.ccw, 3, 1)
-        self.dir_btn = QPushButton("Set direction")
-        self.dir_btn.clicked.connect(self.cmd_direction)
-        pump.addWidget(self.dir_btn, 3, 2)
-        self.limits = QLabel()
-        self.limits.setStyleSheet("color: grey;")
-        pump.addWidget(self.limits, 3, 3, 1, 2)
-        upper_layout.addWidget(pump_box, 3)
-        # the run
-        run_box = QGroupBox("Column run")
-        run = QVBoxLayout(run_box)
-        self.run_status = _rich(QLabel())
-        run.addWidget(self.run_status)
-        self.next_label = _rich(QLabel())
-        run.addWidget(self.next_label)
-        buttons = QHBoxLayout()
-        self.swap_now_btn = QPushButton("Swap now…")
-        self.swap_now_btn.clicked.connect(self.cmd_swap_now)
-        buttons.addWidget(self.swap_now_btn)
-        self.hold_reason = QComboBox()
-        self.hold_reason.setEditable(True)
-        self.hold_reason.setMinimumWidth(150)
-        buttons.addWidget(self.hold_reason)
-        self.hold_btn = QPushButton("Pause for…")
-        self.hold_btn.clicked.connect(self.cmd_hold)
-        buttons.addWidget(self.hold_btn)
-        self.resume_btn = QPushButton("Resume pump")
-        self.resume_btn.clicked.connect(self.cmd_resume)
-        buttons.addWidget(self.resume_btn)
-        self.silence_btn = QPushButton("Silence alarm")
-        self.silence_btn.clicked.connect(lambda: self.send("alarm.silence"))
-        buttons.addWidget(self.silence_btn)
-        buttons.addStretch()
-        run.addLayout(buttons)
-        upper_layout.addWidget(run_box, 4)
-        split.addWidget(upper)
-
-        self.now_table = QTableWidget(0, 0)
-        self.now_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.now_table.verticalHeader().setVisible(False)
-        self.now_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.now_table.horizontalHeader().setStretchLastSection(True)
-        split.addWidget(self.now_table)
-        lower = QSplitter(Qt.Orientation.Horizontal)
-        events_box = QWidget()
-        events_layout = QVBoxLayout(events_box)
-        events_layout.setContentsMargins(0, 0, 0, 0)
-        events_layout.addWidget(QLabel("<b>Run events</b> (newest first)"))
-        self.events = QListWidget()
-        events_layout.addWidget(self.events, 1)
-        lower.addWidget(events_box)
-        log_box = QWidget()
-        log_layout = QVBoxLayout(log_box)
-        log_layout.setContentsMargins(0, 0, 0, 0)
-        log_layout.addWidget(QLabel("<b>Its event log</b> (newest last)"))
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMaximumBlockCount(LOG_SHOWN)
-        log_layout.addWidget(self.log, 1)
-        lower.addWidget(log_box)
-        split.addWidget(lower)
-        split.setStretchFactor(0, 2)
-        split.setStretchFactor(1, 1)
-        split.setStretchFactor(2, 2)
-        self.result_label = QLabel()
-        self.result_label.setWordWrap(True)
-        outer.addWidget(self.result_label)
-
-    # connecting
-    def _target(self):
-        host, port = remote_api.split_address(self.address.text())
-        return host, port
-
-    def cmd_toggle(self):
-        if self.client:
-            self.disconnect()
-        else:
-            self.cmd_connect()
-
-    def cmd_connect(self):
-        try:
-            host, port = self._target()
-        except remote_api.RemoteError as e:
-            self.conn_label.setText(f"<span style='color:#ff6b6b;'>{html.escape(str(e))}</span>")
-            return
-        self.config["remote_address"] = self.address.text().strip()
-        self.save_config()
-        token = self.credentials.get(host, port)
-        if not token:
-            self.conn_label.setText(
-                f"This computer isn't paired with {html.escape(host)} yet: press <b>Pair…</b> and type "
-                "the code shown on it (Settings > Remote > Pair a computer)."
-            )
-            return
-        self._generation += 1
-        self.client = self.make_client(host, port, token)
-        self._since = 0
-        self.log.clear()
-        self.connect_btn.setText("Disconnect")
-        self.address.setEnabled(False)
-        self.conn_label.setText(f"Connecting to {html.escape(host)}…")
-        self.timer.start(POLL_MS)
-        self.poll()
-
-    def disconnect(self):
-        self.timer.stop()
-        self._generation += 1
-        self.client = None
-        self._busy = False
-        self.connect_btn.setText("Connect")
-        self.address.setEnabled(True)
-        self.conn_label.setText("Not connected.")
-        self._show_state(None)
-
-    def cmd_pair(self):
-        try:
-            host, port = self._target()
-        except remote_api.RemoteError as e:
-            self.conn_label.setText(f"<span style='color:#ff6b6b;'>{html.escape(str(e))}</span>")
-            return
-        code, ok = QInputDialog.getText(
-            self,
-            "Pair with the pump's computer",
-            f"The 6-digit code shown on {host} (Settings > Remote > Pair a computer):",
-        )
-        if not ok or not code.strip():
-            return
-        name = self.config.get("remote_name") or platform.node()
-        try:
-            token, computer = self.make_client(host, port).pair(code.replace(" ", ""), name)
-        except remote_api.RemoteError as e:
-            self.conn_label.setText(f"<span style='color:#ff6b6b;'>Not paired: {html.escape(str(e))}</span>")
-            return
-        self.credentials.set(host, port, token, computer)
-        self.conn_label.setText(f"Paired with {html.escape(computer or host)}.")
-        if self.client:
-            self.disconnect()
-        self.cmd_connect()
-
-    # polling (a thread per request, so a slow network never freezes this window)
-    def poll(self):
-        if not self.client or self._busy:
-            return
-        self._busy = True
-        client, since, gen = self.client, self._since, self._generation
-
-        def work():
-            try:
-                state = client.state(since)
-            except remote_api.RemoteError as e:
-                self.signals.failed.emit(str(e), e.status, gen)
-                return
-            self.signals.state.emit(state, gen)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _on_state(self, state, gen):
-        if gen != self._generation:
-            return
-        self._busy = False
-        self._last_ok = time.time()
-        lines = state.get("log") or []
-        if lines and int(lines[0][0]) <= self._since:  # the app there restarted: its log starts again
-            self.log.clear()
-            self._since = 0
-        for seq, line, error in lines:
-            self.log.appendHtml(
-                f"<span style='color:#ff6b6b;'>{html.escape(line)}</span>" if error else html.escape(line)
-            )
-            self._since = max(self._since, int(seq))
-        self.state = state
-        self._show_state(state)
-
-    def _on_failed(self, message, status, gen):
-        if gen != self._generation:
-            return
-        self._busy = False
-        stale = time.time() - self._last_ok if self._last_ok else None
-        text = html.escape(message)
-        if status == 401:
-            text += " Press <b>Pair…</b> to pair again."
-            self.timer.stop()
-        if stale is not None and stale > STALE_S:
-            text += f" Last update {int(stale)} s ago: what's below may be out of date."
-        self.conn_label.setText(f"<span style='color:#ff6b6b;'>{text}</span>")
-        if status == 401:
-            self._show_state(None)
-
-    # showing
-    def _show_state(self, state):
-        control = bool(state) and state.get("access") == "control"
-        pump = (state or {}).get("pump") or {}
-        run = (state or {}).get("run") or {}
-        if state:
-            access = "watch and control" if control else "watch only"
-            computer, version = html.escape(state.get("computer", "")), html.escape(state.get("version", ""))
-            when = time.strftime("%H:%M:%S", time.localtime(state.get("time", time.time())))
-            self.conn_label.setText(
-                f"Connected to <b>{computer}</b> (app {version}, {access}). Updated {when}."
-            )
-        # pump
-        if pump:
-            bits = [
-                pump.get("status", ""),
-                pump.get("running_text", ""),
-                pump.get("mode", ""),
-                pump.get("health", ""),
-            ]
-            self.pump_status.setText("  ·  ".join(b for b in bits if b))
-        else:
-            self.pump_status.setText("")
-        for tile, text in zip(self.tiles, pump.get("tiles") or ["—"] * 5, strict=False):
-            tile.setText(text)
-        alarm = pump.get("alarm") or ""
-        self.alarm.setText(alarm)
-        self.alarm.setVisible(bool(alarm))
-        if pump and not self.flow.hasFocus() and not self.flow.text():
-            self.flow.setText(pump.get("flow_box", ""))
-        self.flow_unit.setText(pump.get("unit", ""))
-        self.limits.setText(pump.get("limits", ""))
-        if pump and not self.dir_btn.hasFocus():
-            if self._dir_shown != pump.get("ccw"):
-                self._dir_shown = pump.get("ccw")
-                (self.ccw if pump.get("ccw") else self.cw).setChecked(True)
-        pump_ok = control and bool(pump.get("connected"))
-        for w in (self.start_btn, self.stop_btn, self.flow_btn, self.dir_btn):
-            w.setEnabled(pump_ok)
-        self.dir_btn.setEnabled(pump_ok and not pump.get("busy"))
-        # run
-        self.run_status.setText(run.get("status_html", ""))
-        self.next_label.setText(run.get("next_html", ""))
-        can = run.get("can") or {}
-        self.swap_now_btn.setEnabled(control and bool(can.get("swap_now")))
-        self.hold_btn.setEnabled(control and bool(can.get("hold")))
-        self.hold_reason.setEnabled(control and bool(can.get("hold")))
-        self.resume_btn.setVisible(bool(can.get("resume")))
-        self.resume_btn.setEnabled(control)
-        self.silence_btn.setVisible(bool(can.get("silence")))
-        self.silence_btn.setEnabled(control)
-        reasons = run.get("hold_reasons") or []
-        if reasons and self.hold_reason.count() == 0:
-            self.hold_reason.addItems(reasons)
-        self._fill_who(run)
-        self._show_bar(run.get("bar"), control)
-        self._fill_table(run.get("headers") or [], run.get("rows") or [])
-        events = run.get("events") or []
-        if [self.events.item(i).text() for i in range(self.events.count())] != events:
-            self.events.clear()
-            self.events.addItems(events)
-
-    _dir_shown = None
-
-    def _fill_who(self, run):
-        items = run.get("who_items") or []
-        if self.who.property("items") != items:
-            current = self.who.currentText() or run.get("who_last", "")
-            self.who.clear()
-            self.who.addItems(items)
-            self.who.setProperty("items", items)
-            self.who.setCurrentText(current)
-
-    def _show_bar(self, bar, control):
-        if not bar:
-            self.bar.hide()
-            return
-        self.bar.show()
-        self.bar.setStyleSheet(BAR_DUE_STYLE if bar.get("due") else BAR_STYLE)
-        self.bar_label.setText(bar.get("html", ""))
-        self.who.setVisible(bool(bar.get("who")))
-        self.start_swap_btn.setVisible(bool(bar.get("start")))
-        self.done_btn.setVisible(bool(bar.get("done")))
-        self.done_btn.setText(bar.get("done_text") or "Done")
-        self.cancel_btn.setVisible(bool(bar.get("cancel")))
-        for w in (
-            self.start_swap_btn,
-            self.done_btn,
-            self.cancel_btn,
-            self.save_bottles_btn,
-            self.skip_bottles_btn,
-        ):
-            w.setEnabled(control)
-        self._set_bottles(bar.get("bottles") or [])
-
-    def _set_bottles(self, columns):
-        key = tuple(tuple(c) for c in columns)
-        self.bottles.setVisible(bool(columns))
-        if key == self._bottle_key:
-            return
-        self._bottle_key = key
-        grid = self.bottle_grid
-        while grid.count():
-            item = grid.takeAt(0)
-            w = item.widget()
-            if w is not None and w not in (self.save_bottles_btn, self.skip_bottles_btn):
-                w.deleteLater()
-        self._bottle_edits = {}
-        if not columns:
-            return
-        grid.addWidget(QLabel("Column"), 0, 0)
-        grid.addWidget(QLabel("Bottle (g)"), 1, 0)
-        grid.addWidget(QLabel("Emptied to (g)"), 2, 0)
-        for n, (cid, label) in enumerate(columns, start=1):
-            grid.addWidget(QLabel(f"<b>{html.escape(str(label))}</b>"), 0, n)
-            mass, emptied = QLineEdit(), QLineEdit()
-            for box in (mass, emptied):
-                box.setValidator(QDoubleValidator(0.0, MAX_MASS_G, 3, box))
-                box.setMaximumWidth(110)
-            mass.setPlaceholderText("g")
-            emptied.setPlaceholderText("if emptied")
-            grid.addWidget(mass, 1, n)
-            grid.addWidget(emptied, 2, n)
-            self._bottle_edits[cid] = (mass, emptied)
-        n = len(columns) + 1
-        grid.addWidget(self.save_bottles_btn, 1, n)
-        grid.addWidget(self.skip_bottles_btn, 2, n)
-        grid.setColumnStretch(n + 1, 1)
-
-    def _fill_table(self, headers, rows):
-        table = self.now_table
-        if table.columnCount() != len(headers):
-            table.setColumnCount(len(headers))
-        table.setHorizontalHeaderLabels(headers)
-        table.setRowCount(len(rows))
-        for r, cells in enumerate(rows):
-            for c, text in enumerate(cells[: len(headers)]):
-                item = table.item(r, c)
-                if item is None:
-                    item = QTableWidgetItem()
-                    table.setItem(r, c, item)
-                if item.text() != text:
-                    item.setText(text)
-                if " of " in text and c == 5:
-                    try:
-                        used, limit = (float(x) for x in text.split(" of "))
-                        item.setForeground(QColor("#ff6b6b") if used > limit else QColor())
-                    except ValueError:
-                        pass
-
-    # commands
-    def _sure(self, title, text):
-        box = QMessageBox(QMessageBox.Icon.Question, title, text, parent=self)
-        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
-        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
-        return box.exec() == QMessageBox.StandardButton.Yes
-
-    def _where(self):
-        return (self.state or {}).get("computer") or "the pump's computer"
-
-    def send(self, command, **args):
-        """Send ``command`` in the background; the answer shows under the window."""
-        if not self.client:
-            return
-        client = self.client
-        self.result_label.setText(f"Sending: {COMMANDS.get(command, command)}…")
-
-        def work():
-            try:
-                reply = client.command(command, **args)
-            except remote_api.RemoteError as e:
-                self.signals.command_done.emit(command, None, str(e))
-                return
-            self.signals.command_done.emit(command, reply, "")
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _on_command_done(self, command, reply, error):
-        label = COMMANDS.get(command, command)
-        if error:
-            self.result_label.setText(
-                f"<span style='color:#ff6b6b;'>{html.escape(label)}: not done. {html.escape(error)}</span>"
-            )
-            return
-        messages = " ".join(m for m in (reply.get("messages") or []) if m)
-        if reply.get("ok"):
-            self.result_label.setText(f"{html.escape(label)}: done. {html.escape(messages)}")
-        else:
-            self.result_label.setText(
-                f"<span style='color:#ff6b6b;'>{html.escape(label)}: not done. {html.escape(messages)}</span>"
-            )
-        self.poll()
-
-    def cmd_pump(self, command, label):
-        if self._sure(label, f"{label} on {self._where()}?"):
-            self.send(command)
-
-    def cmd_flow(self):
-        try:
-            flow = float(self.flow.text())
-        except ValueError:
-            self.result_label.setText("Type a flow rate first.")
-            return
-        unit = ((self.state or {}).get("pump") or {}).get("unit", "")
-        running = ((self.state or {}).get("pump") or {}).get("running")
-        extra = " The pump stops for a moment while it changes." if running else ""
-        if self._sure(
-            "Set the flow rate", f"Set the flow rate on {self._where()} to {flow:g} {unit}?{extra}"
-        ):
-            self.send("pump.flow", flow=flow)
-
-    def cmd_direction(self):
-        ccw = self.ccw.isChecked()
-        name = "counter-clockwise" if ccw else "clockwise"
-        if self._sure("Set the direction", f"Turn the pump on {self._where()} {name}?"):
-            self.send("pump.direction", ccw=ccw)
-
-    def cmd_start_swap(self):
-        self.send("run.start_swap", who=self.who.currentText())
-
-    def cmd_swap_now(self):
-        if self._sure("Swap now?", f"Start the next visit's swap on {self._where()} now, before it's due?"):
-            self.send("run.start_swap", who=self.who.currentText())
-
-    def cmd_done(self):
-        run = (self.state or {}).get("run") or {}
-        self.send("run.end_hold" if run.get("hold") else "run.done")
-
-    def cmd_cancel_swap(self):
-        if self._sure(
-            "Cancel the swap?", "Nothing was changed: run the pump again with the same cartridges?"
-        ):
-            self.send("run.cancel_swap")
-
-    def cmd_hold(self):
-        reason = self.hold_reason.currentText().strip()
-        if not reason:
-            self.result_label.setText("Say what the pause is for.")
-            return
-        if self._sure("Pause the pump?", f"Pause the pump on {self._where()} for: {reason}?"):
-            self.send("run.hold", reason=reason, who=self.who.currentText())
-
-    def cmd_resume(self):
-        if self._sure("Resume the pump?", f"Run the pump on {self._where()} again?"):
-            self.send("run.resume_pump")
-
-    def cmd_save_bottles(self):
-        values, missing = {}, []
-        for cid, (mass, emptied) in self._bottle_edits.items():
-            m, e = mass.text().replace(",", ".").strip(), emptied.text().replace(",", ".").strip()
-            if not m:
-                missing.append(cid)
-            values[cid] = [m, e or None]
-        if missing:
-            self.result_label.setText(
-                "Type a mass for every bottle (or press Skip): " + ", ".join(missing) + "."
-            )
-            return
-        self.send("run.save_bottles", values=values)
-        for mass, emptied in self._bottle_edits.values():
-            mass.clear()
-            emptied.clear()
-
-    def cmd_skip_bottles(self):
-        self.send("run.skip_bottles")
-
-    def closeEvent(self, event):
-        self.disconnect()
-        super().closeEvent(event)

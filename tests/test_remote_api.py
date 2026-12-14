@@ -105,8 +105,8 @@ def server(tmp_path):
     paired = remote_api.PairedComputers(str(tmp_path / "paired.json"))
     pairing = remote_api.Pairing()
 
-    def get_state(since):
-        return {"pump": {"running": True}, "since": since}
+    def get_state(since, known):
+        return {"pump": {"running": True}, "since": since, "known": known}
 
     def run_command(who, command, args):
         calls.append((who, command, args))
@@ -133,6 +133,10 @@ def test_pair_watch_and_command(server):
     assert computer == "Lab PC" and srv.paired.check(token) == "MacBook"
     state = client.state(since=7)
     assert state["pump"]["running"] and state["since"] == 7 and state["access"] == "control"
+    assert state["known"] == {"run": "", "hist": ""}
+    # What the other computer already has comes along (hex keys only: anything else is dropped).
+    state = client.state(since=7, run="0a1b2c", hist="ff<script>")
+    assert state["known"] == {"run": "0a1b2c", "hist": "ffc"}
     assert srv.watchers() == ["MacBook"]
     reply = client.command("pump.stop")
     assert reply == {"ok": True, "messages": ["did pump.stop"]}
@@ -172,7 +176,7 @@ def test_bad_requests_are_refused(server):
 def test_a_slow_window_answers_503(tmp_path):
     paired = remote_api.PairedComputers(str(tmp_path / "paired.json"))
 
-    def get_state(since):
+    def get_state(since, known):
         raise TimeoutError("timed out")
 
     srv = remote_api.Server(paired, remote_api.Pairing(), get_state, None, lambda: "control")
@@ -211,3 +215,13 @@ def test_requests_run_in_parallel(server):
     for t in threads:
         t.join(5)
     assert len(results) == 5
+
+
+def test_saved_pump_computers_and_ip_addresses(tmp_path):
+    creds = remote_api.Credentials(str(tmp_path / "creds.json"))
+    assert creds.servers() == {}
+    creds.set("lab-pc.tail1234.ts.net", 8651, "t" * 43, "DESKTOP-1")
+    creds.set("lab-pc", 8651, "t" * 43, "DESKTOP-1")
+    assert sorted(creds.servers()) == ["lab-pc.tail1234.ts.net:8651", "lab-pc:8651"]
+    assert remote_api.is_ip("100.64.1.2") and remote_api.is_ip("fd7a:115c:a1e0::1")
+    assert not remote_api.is_ip("lab-pc")
