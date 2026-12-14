@@ -1,7 +1,7 @@
 # One-hour dry run (four columns, DI water)
 
 A rehearsal of a column run, compressed into an hour: the same kinds of visits as the first run's
-plan, five to fifteen minutes apart, to try every part of the Scheduler with DI water before the
+plan, five to fifteen minutes apart, to try every part of a column run with DI water before the
 real run.
 
 | File | What it is |
@@ -17,12 +17,12 @@ carbons at 60 min, and the run ends by itself after the last swap.
 ## Set-up
 
 1. Connect, **Enable Remote**, Continuous mode, 0.40 mL/min (the plan's flow), **Apply Parameters**, **Start**.
-2. Scheduler → Setup: run name `Dry run`, Run ID `DRY1`. **Load plan CSVs…** and pick all four
+2. Setup (left side, under Column run): run name `Dry run`, Run ID `DRY1`. **Load plan CSVs…** and pick all four
    files in this folder. Columns 1 and 2 on `dry_run_carbons`, 3 on `dry_run_iPP_gel`, 4 on
    `dry_run_sPS_gel` (channels 1 to 4, 0.40 mL/min, 3.93 mL).
 3. Warn **2 min** before, resume a swap after **2 min**, staffed hours **0 to 24**. Switch on the
    bottle masses and, if you use them, the Discord alerts (**Send test alert**).
-4. The Calendar page should show seven visits.
+4. Calendar should show seven visits.
 
 ## During the hour (minutes after time zero)
 
@@ -44,5 +44,5 @@ carbons at 60 min, and the run ends by itself after the last swap.
 | 55 | Swap: C04a to C04b | |
 | 60 | Last swap, weigh the last two bottles, stop the pump | The run ends by itself |
 
-Afterwards, open `fraction_log.csv` from the Log page: 24 rows with IDs `DRY1-…`, and each
+Afterwards, open `fraction_log.csv` from Column log: 24 rows with IDs `DRY1-…`, and each
 cartridge's bottle volume close to its estimated volume.

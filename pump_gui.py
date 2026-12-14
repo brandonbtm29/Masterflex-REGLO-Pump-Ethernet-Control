@@ -1,6 +1,6 @@
 """Masterflex REGLO pump controller: a PyQt6 GUI that drives the pump over EtherNet/IP."""
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 import os
 import sys
@@ -40,6 +40,7 @@ import crash_log
 import diagnostics
 import dispense
 import protocol as proto
+import rail
 import remote_api
 import remote_ui
 import runlog
@@ -112,6 +113,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -249,8 +251,13 @@ def open_path(path):
 
 
 class CollapsibleBox(QWidget):
-    def __init__(self, title="", parent=None, expanded=True):
+    """A section with a title bar that opens and closes it. ``plain``: no title bar, always open
+    (a section that has the rail panel's title instead)."""
+
+    def __init__(self, title="", parent=None, expanded=True, plain=False):
         super().__init__(parent)
+        self.plain = plain
+        expanded = expanded or plain
         self.toggle_button = QToolButton(checkable=True, checked=expanded)
         self.title_text = title
         self.toggle_button.setStyleSheet(
@@ -269,6 +276,8 @@ class CollapsibleBox(QWidget):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.addWidget(self.toggle_button)
         main_layout.addWidget(self.content_area)
+        if plain:
+            self.toggle_button.hide()
 
     def on_toggle(self, checked):
         title = self.title_text.replace("&", "&&")  # a single & would become a keyboard shortcut
@@ -347,11 +356,12 @@ class TileGrid(QWidget):
 
     def resizeEvent(self, event):
         width = event.size().width()
-        columns = 3 if width >= 420 else 2
+        columns = 3 if width >= 640 else 2
         if columns != self.columns:
             self.columns = columns
             self.relayout()
-        self._set_font(16 if width / self.columns >= 230 else 12)
+        each = width / self.columns
+        self._set_font(16 if each >= 240 else 13 if each >= 195 else 11 if each >= 160 else 9)
         super().resizeEvent(event)
 
     def move_tile(self, key, step):
@@ -880,30 +890,51 @@ class MasterflexPumpGUI(QMainWindow):
         self._pump_alarm = ""  # from the pump's status (head open, fault); set by update_dashboard
         swap_bar_index = main_layout.count()  # the Scheduler's swap bar goes here, above the tabs
 
-        # ---- SPLIT LAYOUT: settings on the left, readouts and logs on the right ----
-        # A splitter, not fixed widths, so the window still works at its minimum size.
-        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.main_splitter.setChildrenCollapsible(False)
-        # Two tabs: the pump's own controls, and the Scheduler for column runs.
-        self.tabs = QTabWidget()
-        main_layout.addWidget(self.tabs, 1)
-        self.tabs.addTab(self.main_splitter, "Pump")
-
-        # ---- LEFT PANEL ----
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setMinimumWidth(300)
-        scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
-        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        left_widget = QWidget()
-        self.left_panel = QVBoxLayout(left_widget)
-        self.left_panel.setContentsMargins(0, 0, 6, 0)
-        scroll_area.setWidget(left_widget)
-        self.main_splitter.addWidget(scroll_area)
+        # ---- BODY: the section rail down the left, the open section's panel beside it, then the
+        # readouts and the event log (rail.py, as in Balance Streamer). Splitter, not fixed widths,
+        # so the window still works at its minimum size.
+        body = QHBoxLayout()
+        body.setSpacing(0)
+        main_layout.addLayout(body, 1)
+        self.rail = rail.SectionRail()
+        self.rail.clicked.connect(self._rail_clicked)
+        body.addWidget(self.rail)
+        self.body_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.body_splitter.setChildrenCollapsible(False)
+        body.addWidget(self.body_splitter, 1)
+        self.panel = QFrame()
+        self.panel.setObjectName("sectionPanel")
+        panel_layout = QVBoxLayout(self.panel)
+        panel_layout.setContentsMargins(4, 0, 6, 0)
+        panel_header = QHBoxLayout()
+        self.panel_title = QLabel()
+        title_font = self.panel_title.font()
+        title_font.setBold(True)
+        title_font.setPointSizeF(title_font.pointSizeF() * 1.15)
+        self.panel_title.setFont(title_font)
+        panel_header.addWidget(self.panel_title)
+        panel_header.addStretch()
+        self.panel_close_btn = QToolButton()
+        self.panel_close_btn.setText("×")
+        self.panel_close_btn.setAutoRaise(True)
+        self.panel_close_btn.setToolTip("Close the panel; click a section on the left to open it again")
+        self.panel_close_btn.clicked.connect(lambda: self.open_section(None))
+        panel_header.addWidget(self.panel_close_btn)
+        panel_layout.addLayout(panel_header)
+        self.section_stack = QStackedWidget()
+        panel_layout.addWidget(self.section_stack, 1)
+        self.body_splitter.addWidget(self.panel)
+        self.body_splitter.splitterMoved.connect(lambda *_: self._remember_panel_width())
+        self.open_section_key = None
+        self._panel_widths = {}  # rail group -> the panel's width last time one of its sections was open
+        self._section_pages = {}
+        self._section_layouts = {}
+        for key in ("connect", "controls", "params", "notes"):
+            self._make_section_page(key, scroll=True)
+        self._make_section_page("runlog", scroll=False)
 
         # 1. Connection
-        conn_group = CollapsibleBox("Connection")
+        conn_group = CollapsibleBox("Connection", plain=True)
         conn_layout = QGridLayout(conn_group.content_area)
 
         conn_layout.addWidget(QLabel("Pump IP:"), 0, 0)
@@ -928,10 +959,10 @@ class MasterflexPumpGUI(QMainWindow):
         conn_layout.addWidget(self.remote_window_btn, 1, 2)
         conn_layout.setColumnStretch(1, 1)
 
-        self.left_panel.addWidget(conn_group)
+        self._section_layouts["connect"].addWidget(conn_group)
 
         # 2. Controls Frame
-        controls_group = CollapsibleBox("Operational Controls")
+        controls_group = CollapsibleBox("Operational Controls", plain=True)
         controls_layout = QVBoxLayout(controls_group.content_area)
 
         self.mode_group = QButtonGroup(self)
@@ -972,10 +1003,10 @@ class MasterflexPumpGUI(QMainWindow):
         dir_row.addStretch()
         controls_layout.addLayout(dir_row)
 
-        self.left_panel.addWidget(controls_group)
+        self._section_layouts["controls"].addWidget(controls_group)
 
         # 3. Parameter Settings Frame
-        params_group = CollapsibleBox("Parameter Settings")
+        params_group = CollapsibleBox("Parameter Settings", plain=True)
         self.params_layout = QGridLayout(params_group.content_area)
 
         self.flow_limits_label = QLabel("Calibrated Limits:\nMin: -- | Max: --")
@@ -1020,22 +1051,22 @@ class MasterflexPumpGUI(QMainWindow):
         self.apply_params_btn.setStyleSheet(button_style(MASTERFLEX_ORANGE))
         self.apply_params_btn.clicked.connect(self.cmd_apply_params)
 
-        self.left_panel.addWidget(params_group)
-        self.left_panel.addStretch()
-        self._left_scroll = scroll_area
+        self._section_layouts["params"].addWidget(params_group)
+        for key in ("connect", "controls", "params"):
+            self._section_layouts[key].addStretch()
 
         # ---- RIGHT PANEL ----
         right_widget = QWidget()
         right_panel = QVBoxLayout(right_widget)
         right_panel.setContentsMargins(6, 0, 0, 0)
         right_widget.setMinimumWidth(RIGHT_PANEL_MIN)
-        self.main_splitter.addWidget(right_widget)
-        self.main_splitter.setStretchFactor(0, 0)
-        self.main_splitter.setStretchFactor(1, 1)
-        self.main_splitter.setSizes([400, 900])
+        self.body_splitter.addWidget(right_widget)
+        self.body_splitter.setStretchFactor(0, 0)
+        self.body_splitter.setStretchFactor(1, 1)
+        self.main_view = right_widget
 
         # 1. Real-Time Monitor: tiles in a grid, all visible at once.
-        monitor_group = CollapsibleBox("Real-Time Feedback")
+        monitor_group = CollapsibleBox("Real-Time Feedback", plain=True)
         monitor_layout = QVBoxLayout(monitor_group.content_area)
         monitor_layout.setContentsMargins(0, 4, 0, 4)
         self.tiles = TileGrid(self.save_monitor_order)
@@ -1081,11 +1112,10 @@ class MasterflexPumpGUI(QMainWindow):
         monitor_layout.addWidget(self.tiles)
         right_panel.addWidget(monitor_group)
 
-        # 2. Run history and event log, side by side; drag the divider to share the space.
+        # 2. Run history (the Run log section) and the event log (under the readouts).
         history_box = QWidget()
         history_layout = QVBoxLayout(history_box)
         history_layout.setContentsMargins(0, 0, 0, 0)
-        history_layout.addWidget(QLabel("<b>Dispense Run History</b>"))
 
         # A table, newest first: one column per field instead of one long line per run.
         self.run_table = QTableWidget(0, len(HISTORY_COLUMNS))
@@ -1124,18 +1154,14 @@ class MasterflexPumpGUI(QMainWindow):
         events_layout.addWidget(self.console_textbox, 1)
         self.log_msg_ui("Ready. Enter Target and Connect.")
 
-        self.logs_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.logs_splitter.setChildrenCollapsible(False)
-        self.logs_splitter.addWidget(history_box)
-        self.logs_splitter.addWidget(events_box)
-        self.logs_splitter.setStretchFactor(0, 3)
-        self.logs_splitter.setStretchFactor(1, 2)
-        right_panel.addWidget(self.logs_splitter, 1)
+        self._section_layouts["runlog"].addWidget(history_box, 1)
+        right_panel.addWidget(events_box, 1)
 
-        # 3. Experimental notes and metadata tokens, in one row so they don't take the height.
-        notes_group = CollapsibleBox("Experimental Notes", expanded=True)
-        notes_layout = QHBoxLayout(notes_group.content_area)
-        notes_layout.setContentsMargins(0, 4, 0, 0)
+        # 3. Experimental notes and metadata tokens (the Notes section); the run log's file
+        # buttons and Auto-Log go under the run history.
+        notes_group = CollapsibleBox("Experimental Notes", plain=True)
+        notes_layout = QVBoxLayout(notes_group.content_area)
+        notes_layout.setContentsMargins(0, 0, 0, 0)
 
         notes_controls = QVBoxLayout()
         self.open_log_btn = QPushButton("Open Log Folder")
@@ -1151,12 +1177,12 @@ class MasterflexPumpGUI(QMainWindow):
         self.auto_log_cb.setChecked(bool(self.config_data.get("auto_log", False)))
         self.auto_log_cb.toggled.connect(lambda _: self.save_all_settings())
         notes_controls.addWidget(self.auto_log_cb)
-        notes_controls.addStretch()
-        notes_layout.addLayout(notes_controls)
+        self._section_layouts["runlog"].addLayout(notes_controls)
 
         self.notes_entry = QTextEdit()
         self.notes_entry.setPlaceholderText("Notes for the next runs (saved with each START row)")
-        self.notes_entry.setMaximumHeight(150)
+        self.notes_entry.setMinimumHeight(120)
+        self.notes_entry.setMaximumHeight(240)
         notes_layout.addWidget(self.notes_entry, 1)
 
         # Metadata Tokens
@@ -1180,7 +1206,7 @@ class MasterflexPumpGUI(QMainWindow):
         self.tokens_outer_layout.addWidget(self.btn_add_tab_token)
 
         self.token_inputs = {}
-        notes_layout.addWidget(self.gb_tokens, 1)
+        notes_layout.addWidget(self.gb_tokens)
 
         # Load tokens from config or inject defaults
         saved_tokens = self.config_data.get("metadata_tokens", {})
@@ -1190,7 +1216,8 @@ class MasterflexPumpGUI(QMainWindow):
         for name, val in saved_tokens.items():
             self.add_custom_token_ui(name, val)
 
-        right_panel.addWidget(notes_group)
+        self._section_layouts["notes"].addWidget(notes_group)
+        self._section_layouts["notes"].addStretch()
 
         # 4. Status bar along the bottom of the window, version on the right.
         status_bar = self.statusBar()
@@ -1249,21 +1276,116 @@ class MasterflexPumpGUI(QMainWindow):
         # Sections open or closed as they were last time.
         collapsed = set(self.config_data.get("collapsed_sections") or [])
         for box in self.findChildren(CollapsibleBox):
+            if box.plain:
+                continue
             if box.title_text in collapsed:
                 box.set_expanded(False)
             box.toggled_by_user = self._section_toggled
-        # The left panel never scrolls sideways, so make it at least as wide as its contents.
-        bar = self._left_scroll.verticalScrollBar().sizeHint().width()
-        left_min = self._left_scroll.widget().minimumSizeHint().width() + bar
-        self._left_scroll.setMinimumWidth(left_min)
-        # And never let the window get narrower than both panels need (bigger fonts or display
-        # scaling make the left panel wider), or they'd overlap.
-        self.setMinimumWidth(max(self.minimumWidth(), left_min + RIGHT_PANEL_MIN + 40))
+        # The pump's sections never scroll sideways, so the panel is at least as wide as they need.
+        # And the window is never narrower than the rail, that panel and the readouts need
+        # (bigger fonts or display scaling make them wider), or they'd overlap.
+        bar = self._section_pages["params"].verticalScrollBar().sizeHint().width()
+        widths = [
+            page.widget().minimumSizeHint().width()
+            for page in self._section_pages.values()
+            if isinstance(page, QScrollArea)
+        ]
+        self.panel.setMinimumWidth(max(widths) + bar + 12)
+        rail_width = self.rail.width()
+        self.setMinimumWidth(
+            max(self.minimumWidth(), rail_width + self.panel.minimumWidth() + RIGHT_PANEL_MIN + 40)
+        )
         self.update_control_states()
-        # Column runs (scheduler_tab.py): the tab, and its swap bar above both tabs.
+        # Column runs (scheduler_tab.py): its swap bar goes above everything, and its pages are the
+        # rail's Column run sections, in the same panel.
         self.scheduler = scheduler_tab.SchedulerTab(self, COLUMN_RUNS_DIR, opener=open_path)
         main_layout.insertWidget(swap_bar_index, self.scheduler.bar)
-        self.tabs.addTab(self.scheduler, "Scheduler")
+        for button in self.scheduler.page_buttons:
+            button.hide()
+        self.section_stack.addWidget(self.scheduler)
+        for key in rail.COLUMN_PAGES:
+            self._section_pages[key] = self.scheduler
+        self.scheduler.page_hook = self._scheduler_page_shown
+        self.open_section("run" if self.scheduler.active() else rail.DEFAULT_SECTION)
+        # A dot on Run while a swap is due or a column run's alarm is on.
+        self._rail_timer = QTimer(self)
+        self._rail_timer.timeout.connect(self._update_rail)
+        self._rail_timer.start(1000)
+
+    # --- The section rail and its panel (rail.py) ------------------------------------------
+
+    def _make_section_page(self, key, scroll=True):
+        """A page of the panel for one of the pump's sections; ``scroll`` for a tall form."""
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
+        layout.setContentsMargins(0, 0, 0, 0)
+        if scroll:
+            page = QScrollArea()
+            page.setWidgetResizable(True)
+            page.setFrameShape(QScrollArea.Shape.NoFrame)
+            page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            page.setWidget(inner)
+        else:
+            page = inner
+        self.section_stack.addWidget(page)
+        self._section_pages[key] = page
+        self._section_layouts[key] = layout
+
+    def _rail_clicked(self, key):
+        """A rail button: open its section, or close the panel if it's the one open."""
+        self.open_section(None if key == self.open_section_key else key)
+
+    def open_section(self, key):
+        """Show section ``key`` in the panel (None: close the panel)."""
+        if key is not None and not rail.known(key):
+            key = rail.DEFAULT_SECTION
+        self._remember_panel_width()
+        old_group = rail.group(self.open_section_key) if self.open_section_key else None
+        self.open_section_key = key
+        self.rail.set_open(key)
+        if key is None:
+            self.panel.hide()
+            return
+        self.section_stack.setCurrentWidget(self._section_pages[key])
+        self.panel_title.setText(rail.title(key))
+        page = rail.COLUMN_PAGES.get(key)
+        if page is not None and self.scheduler.pages.currentIndex() != page:
+            self.scheduler.show_page(page)
+        was_hidden = self.panel.isHidden()
+        self.panel.show()
+        if was_hidden or old_group != rail.group(key):
+            self._apply_panel_width(rail.group(key))
+
+    def _scheduler_page_shown(self, index):
+        """The Scheduler showed one of its pages (from code): open its section to match."""
+        key = next(k for k, i in rail.COLUMN_PAGES.items() if i == index)
+        if key != self.open_section_key:
+            self.open_section(key)
+
+    def _remember_panel_width(self):
+        if self.open_section_key and not self.panel.isHidden():
+            width = self.body_splitter.sizes()[0]
+            if width > 0:
+                self._panel_widths[rail.group(self.open_section_key)] = width
+
+    def _apply_panel_width(self, group):
+        """The panel as wide as it was last time for this group: by default narrow for the
+        pump's sections, and most of the window for the column run's tables."""
+        total = sum(self.body_splitter.sizes())
+        if total <= 0:
+            total = max(600, self.width() - self.rail.width() - 20)
+        want = self._panel_widths.get(group) or (int(total * 0.62) if group == "column" else 380)
+        want = max(self.panel.minimumWidth(), min(want, total - RIGHT_PANEL_MIN))
+        self.body_splitter.setSizes([want, max(RIGHT_PANEL_MIN, total - want)])
+
+    def _update_rail(self):
+        sched = getattr(self, "scheduler", None)
+        if sched is None:
+            return
+        due = sched._bar_state in ("soon", "due") or bool(sched.run.swap)
+        alarm = bool(sched.alarm_text)
+        tip = "A column run alarm" if alarm else ("A swap is due" if due else "")
+        self.rail.set_attention("run", alarm or due, tip)
 
     def _section_toggled(self, title, expanded):
         collapsed = set(self.config_data.get("collapsed_sections") or [])
@@ -1676,21 +1798,33 @@ class MasterflexPumpGUI(QMainWindow):
                 splitter.restoreState(QByteArray.fromBase64(splitters[name].encode("ascii")))
             except (KeyError, TypeError, AttributeError):
                 pass
-        return bool(self.restoreGeometry(geometry))
+        widths = state.get("panel_widths")
+        if isinstance(widths, dict):
+            self._panel_widths = {
+                g: int(w) for g, w in widths.items() if g in rail.GROUPS and isinstance(w, int)
+            }
+        restored = bool(self.restoreGeometry(geometry))
+        if "section" in state:  # the section open last time (None: the panel was closed)
+            section = state["section"]
+            self.open_section(section if isinstance(section, str) and rail.known(section) else None)
+        return restored
 
     def _splitters(self):
-        return {"main": self.main_splitter, "logs": self.logs_splitter}
+        return {}  # the panel's width is kept per rail group instead (panel_widths)
 
     def save_layout(self):
         """Remember the window's size, position and maximized state (on close and restart)."""
         if not self.layout_file or not self.isVisible():
             return
+        self._remember_panel_width()
         state = {
             "geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
             "splitters": {
                 name: bytes(splitter.saveState().toBase64()).decode("ascii")
                 for name, splitter in self._splitters().items()
             },
+            "section": self.open_section_key,
+            "panel_widths": self._panel_widths,
         }
         tmp = self.layout_file + ".tmp"
         try:
