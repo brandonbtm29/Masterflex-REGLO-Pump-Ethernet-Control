@@ -7,6 +7,20 @@ the last, and changes that break existing settings or workflows bump the first.
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-14
+
+### Added
+- **Metadata tokens can be ticked or unticked**: only ticked tokens are stamped on the run log's
+  START and END rows. Unticked ones keep their value for later. Saved per computer
+  (`metadata_tokens_off`).
+
+### Changed
+- The computer-to-computer part is now called **Sharing** (⚙ Settings → Sharing), so "Remote" only
+  means the pump's own Remote Mode. The event log says "From MacBook: Stop the pump." and the top
+  bar "Watching: MacBook". The settings keys (`remote_access`, `remote_port`) are unchanged.
+- A new install starts without a Flow rate token: every log row has the setpoint in its Flow Rate
+  column already.
+
 ## [2.5.0] - 2026-12-14
 
 One window for every computer: pick which computer's pump it shows.

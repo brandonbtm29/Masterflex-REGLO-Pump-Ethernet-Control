@@ -1,11 +1,11 @@
 """The window side of remote access (remote_api.py has the network side, with no Qt).
 
 On the pump's computer:
-- ``RemoteHost`` starts and stops the server as Settings > Remote says, answers ``/state`` with a
+- ``RemoteHost`` starts and stops the server as Settings > Sharing says, answers ``/state`` with a
   snapshot of what the window shows (``snapshot``), and does ``/command`` actions (``execute``) on
   the window's own thread, through the same methods its buttons call. Every remote action is
   written in that computer's event log with the other computer's name.
-- ``RemoteSettingsBox`` is the Settings > Remote tab: who may watch or control, Pair a computer,
+- ``RemoteSettingsBox`` is the Settings > Sharing tab: who may watch or control, Pair a computer,
   the paired computers.
 
 On the other computer, the main window itself shows the pump's computer (remote_view.py): pick it
@@ -427,13 +427,13 @@ def _do(gui, sched, command, args):
 def execute(gui, sched, who, command, args, sink):
     """Do ``command`` for paired computer ``who``; ``sink`` collects what the window says meanwhile."""
     label = COMMANDS.get(command, command)
-    gui.log_msg(f"Remote ({who}): {label}.")
+    gui.log_msg(f"From {who}: {label}.")
     del sink[:]  # only what the command itself says
     try:
         ok = bool(_do(gui, sched, command, args))
     except CommandError as e:
         sink.append(str(e))
-        gui.log_error(f"Remote ({who}): {e}")
+        gui.log_error(f"From {who}: {e}")
         ok = False
     return {"ok": ok, "messages": list(sink)}
 
@@ -556,7 +556,7 @@ class RemoteHost(QObject):
             if not self.server or self.server.address[0] != remote_api.tailscale_address():
                 self.apply_settings()
         names = self.watchers()
-        text = f"Remote: {', '.join(names)}" if names else ""
+        text = f"Watching: {', '.join(names)}" if names else ""
         if text != self._watchers_text:
             self._watchers_text = text
             self.watchers_changed.emit(text)
@@ -674,7 +674,7 @@ class PairCodeDialog(QDialog):
 
 
 class RemoteSettingsBox(QWidget):
-    """Settings > Remote."""
+    """Settings > Sharing."""
 
     def __init__(self, host, parent=None):
         super().__init__(parent)

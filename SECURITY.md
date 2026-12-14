@@ -8,7 +8,7 @@ I'll reply within a week.
 
 ## Security model
 
-This is a desktop app for a lab bench. It listens on no ports unless you switch on **Remote**
+This is a desktop app for a lab bench. It listens on no ports unless you switch on **Sharing**
 (below).
 
 - **EtherNet/IP has no authentication.** Anyone who can reach the pump's IP address can
@@ -23,14 +23,14 @@ This is a desktop app for a lab bench. It listens on no ports unless you switch 
   files on your computer. Run logs can contain your experiment notes and metadata, so treat
   them like lab notebook data. None of them are committed to this repository.
 
-- **Remote (off by default)** lets your other computers watch the pump, and control it if you
+- **Sharing (off by default)** lets your other computers watch the pump, and control it if you
   allow that, from their own copy of the app (`remote_api.py`, `remote_ui.py`, `remote_view.py`).
   - **Where it listens:** only on the computer's Tailscale address (100.x.y.z), port 8651, and it
     refuses any connection that isn't from a Tailscale address or the computer itself. Never
     forward or expose that port to the internet. Traffic is plain HTTP inside the tailnet, which
     Tailscale encrypts.
   - **Pairing:** every request needs `Authorization: Bearer <token>`. A computer gets its own
-    256-bit token by sending the 6-digit code shown on the pump's computer (Settings → Remote →
+    256-bit token by sending the 6-digit code shown on the pump's computer (Settings → Sharing →
     Pair a computer), which works for 10 minutes and 5 tries, one computer at a time; wrong codes
     are slowed down. The pump's computer keeps only each token's SHA-256 hash, in
     `paired_computers.json` in its app folder (gitignored, never synced, readable only by you);
@@ -52,4 +52,4 @@ This is a desktop app for a lab bench. It listens on no ports unless you switch 
 
 Things that count as security issues here: the app sending commands you didn't ask for,
 writing outside its data and settings folders, or exposing anything to the network beyond
-the pump connection, the discovery broadcast, the alerts and the Remote server described above.
+the pump connection, the discovery broadcast, the alerts and the Sharing server described above.

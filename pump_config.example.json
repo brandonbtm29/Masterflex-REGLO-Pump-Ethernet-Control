@@ -21,8 +21,8 @@
   "metadata_tokens": {
     "Column Name": "",
     "Material": "",
-    "Flow rate": "",
     "Bed length": "",
     "Run #": ""
-  }
+  },
+  "metadata_tokens_off": []
 }

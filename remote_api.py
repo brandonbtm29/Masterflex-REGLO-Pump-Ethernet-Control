@@ -1,6 +1,6 @@
 """Watch and control the pump from another computer, over Tailscale.
 
-The computer cabled to the pump runs the app as usual and, when Settings > Remote says so, also
+The computer cabled to the pump runs the app as usual and, when Settings > Sharing says so, also
 answers other copies of the app over HTTP on its Tailscale address. It stays the only one talking
 to the pump: another computer sees what its screen shows and asks it to do things (Start, Stop,
 a swap's Done...), which it then does exactly as if someone had pressed the button there.
@@ -420,7 +420,7 @@ class _Handler(BaseHTTPRequestHandler):
             time.sleep(PAIR_DELAY)
             self._refuse(
                 HTTPStatus.FORBIDDEN,
-                "Wrong or expired code. On the pump's computer: Settings > Remote > Pair a computer.",
+                "Wrong or expired code. On the pump's computer: Settings > Sharing > Pair a computer.",
             )
             return
         name = clean_name(data.get("name"))
@@ -561,7 +561,7 @@ def _plain_connect_error(host, e):
         return f"Can't find {host}. Is Tailscale on here, and is the name right?"
     if isinstance(e, ConnectionRefusedError) or "refused" in text.lower():
         return (
-            f"{host} refused the connection. Is the app open there, with Settings > Remote set to "
+            f"{host} refused the connection. Is the app open there, with Settings > Sharing set to "
             "allow other computers?"
         )
     return f"Can't reach {host} ({text or type(e).__name__})."

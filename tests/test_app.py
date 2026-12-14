@@ -160,6 +160,32 @@ def test_auto_log_writes_token_columns(window, pump_gui):
     assert rows[-1]["Material"] == "Sample media A"
 
 
+def test_only_ticked_tokens_are_stamped_on_log_rows(window, pump_gui):
+    import json
+
+    import runlog
+
+    assert "Flow rate" not in window.token_inputs  # the setpoint is in every row already
+    window.token_inputs["Material"].setText("Sample media A")
+    window.token_inputs["Run #"].setText("7")
+    window.token_checks["Run #"].setChecked(False)  # saves the settings
+    assert window._token_values() == {"Column Name": "", "Material": "Sample media A", "Bed length": ""}
+    with open(window.config_file, encoding="utf-8") as f:
+        saved = json.load(f)
+    assert saved["metadata_tokens_off"] == ["Run #"] and saved["metadata_tokens"]["Run #"] == "7"
+    window.log_started_run()
+    row = runlog.read(pump_gui.RUN_LOG_BACKUP)[1][-1]
+    assert row["Material"] == "Sample media A" and not row.get("Run #")
+    # Opened again, the box stays unticked.
+    again = pump_gui.MasterflexPumpGUI()
+    try:
+        assert not again.token_checks["Run #"].isChecked() and again.token_checks["Material"].isChecked()
+        assert again.token_inputs["Run #"].text() == "7"
+    finally:
+        again.timer.stop()
+        again.close()
+
+
 def test_unreadable_settings_are_kept_and_reported(pump_gui, qapp):
     path = os.path.join(pump_gui.CONFIG_DIR, "pump_config.json")
     os.makedirs(pump_gui.CONFIG_DIR, exist_ok=True)
@@ -257,7 +283,7 @@ def test_clicking_the_version_opens_settings_on_the_app_tab(window, pump_gui):
     window.settings_btn.click()
     assert window.open_section_key == "settings"
     tabs = [panel.tabview.tabText(i) for i in range(panel.tabview.count())]
-    assert tabs == ["Hardware", "App", "Remote", "Alerts", "Firmware", "Documentation"]
+    assert tabs == ["Hardware", "App", "Sharing", "Alerts", "Firmware", "Documentation"]
     assert panel.isAncestorOf(window.scheduler.alerts_box)  # the phone alerts live in Settings
 
 

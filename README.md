@@ -51,16 +51,16 @@ any REGLO with Advanced Connectivity (models 78018-10, 78018-12, 78018-40 and si
   the run. A program that sees the pump stopped from its touchscreen gives up instead of
   restarting it later.
 - **Experiment notes and metadata tokens**: free-text notes plus named fields (column, material,
-  bed length, run number, or anything you add) that are written into each log row.
+  bed length, run number, or anything you add) that are written into each log row. Untick a
+  token to keep its value without stamping it on the rows.
 - **Remembers your settings** between sessions, and can keep them in a synced folder so several
   computers share them.
 - **Column runs**: several columns on one pump for days or weeks, each with
   its own fraction schedule (from CSV). It plans every visit (cartridge changes included, kept
   to staffed hours), warns before each swap, pauses the pump for it, keeps a fraction log, and
   sounds an alarm for any stop that isn't a swap. See [Column runs](#column-runs).
-- **Remote**: watch the pump, its column run and its log from your other computers' copies of
-  the app over Tailscale, and control it if you allow that (Start, Stop, flow, direction, a
-  swap's Start and Done, pauses, bottle masses). The computer cabled to the pump stays the only
+- **Sharing**: show the pump, its column run and its log in your other computers' copies of
+  the app over Tailscale (pick the computer in the **Pump** box), and control it if you allow that. The computer cabled to the pump stays the only
   one talking to it. See [Watching and controlling from another computer](#watching-and-controlling-from-another-computer).
 - **Firmware helper**: copies a firmware file you downloaded onto a USB drive and shows the
   update steps for the pump.
@@ -123,11 +123,11 @@ In the app: enter the pump's IP address (or click the search button), click **Co
 
 The sections down the left open in the panel beside the readouts and the run history: **Control**
 (the connection, mode and direction, and parameters), **Event log**, **Notes** (metadata tokens,
-then notes), **Settings** (Hardware, App, Remote, Alerts, Firmware, Documentation; also the
+then notes), **Settings** (Hardware, App, Sharing, Alerts, Firmware, Documentation; also the
 **⚙ Settings** button), and the column run's **Run**, **Setup**, **Calendar** and **Column log**.
 The panel remembers its width for each group, and the app opens with the section that was open
 last time. The pump's status (connection, status OK, running, local or remote mode, tube) is along
-the top beside Start and Remote. A dot on **Run** means a swap is due or a column run's alarm is on.
+the top beside Start and Enable Remote. A dot on **Run** means a swap is due or a column run's alarm is on.
 
 | Control | What it does |
 |---|---|
@@ -141,6 +141,7 @@ the top beside Start and Remote. A dot on **Run** means a swap is due or a colum
 | 🔄 on the tiles | Resets cumulative volume (asks first; not during a run) or batch count |
 | Right-click a tile | Moves it earlier or later |
 | Save Selected / Delete Selected | Writes chosen runs from the history table to the CSV log, or removes them from the history and `run_log_backup.csv` (after asking; the previous file is kept as `.bak`). The In CSV column shows which rows are in the CSV |
+| Tick next to a token | Stamps it on every START and END row, or (unticked) keeps it off the log |
 | − next to a token | Removes that metadata field (after asking) |
 | Open Log Folder / Open Log File | Opens the data folder or the CSV log |
 | ⚙ → Hardware | Maximum drive RPM (for the RPM estimate; saved as you change it), icon buttons, the settings folder |
@@ -246,7 +247,7 @@ event log, run history and column run, and, if you allow it, the buttons act the
 does each command through its own buttons and writes it in its event log with the other
 computer's name, so nothing is ever sent to the pump from two places.
 
-1. **On the pump's computer**: ⚙ Settings → **Remote** → Access: **Other computers can watch**,
+1. **On the pump's computer**: ⚙ Settings → **Sharing** → Access: **Other computers can watch**,
    or **…watch and control**. It listens on its Tailscale address only (port 8651). Press **Pair
    a computer…**: it shows a 6-digit code for 10 minutes. (On Windows, allow the app through the
    firewall for Tailscale's addresses the first time.)
@@ -322,7 +323,8 @@ The app writes `pump_config.json` itself; you don't need to edit it.
 | `check_updates_on_start` | Ask GitHub for a newer release at start-up and daily (default `true`) |
 | `monitor_order` | Order of the dashboard tiles (right-click a tile to move it) |
 | `metadata_tokens` | Metadata fields and their values, in order |
-| `remote_access` | `off` (default), `watch` or `control`: what paired computers may do (⚙ → Remote) |
+| `metadata_tokens_off` | The tokens that are unticked (kept, not written to the log) |
+| `remote_access` | `off` (default), `watch` or `control`: what paired computers may do (⚙ → Sharing) |
 | `remote_port` | Port the pump's computer listens on, on its Tailscale address (default 8651) |
 | `remote_view` | The computer this window showed last (`name:port`), or empty for this computer's own pump |
 | `column_run_ntfy` | ntfy alerts: `enabled`, `click` (run sheet link), `events`, `heartbeat` |
@@ -425,7 +427,7 @@ Three things about the REGLO make this different from talking to a PLC:
   a second app connected to the same pump (on another computer) would fight it and stop the
   pump. To use the pump from another computer, pick the pump's computer in the **Pump** box (that
   computer's app talks to the pump's computer, not to the pump) or use a remote desktop.
-- **Remote needs Tailscale** on both computers, and the pump computer's app open; an alert or a
+- **Sharing needs Tailscale** on both computers, and the pump computer's app open; an alert or a
   command can't reach a computer that's off or asleep.
 - **USB is for firmware only.** The REGLO's USB port can't control the pump, and the older
   `masterflex-serial` library for L/S and I/P pumps doesn't work with this series.

@@ -140,7 +140,7 @@ class PairDialog(QDialog):
         self.setWindowTitle("Pair with another computer")
         layout = QVBoxLayout(self)
         intro = QLabel(
-            "On the computer that's cabled to the pump: Settings > Remote, allow other computers, then "
+            "On the computer that's cabled to the pump: Settings > Sharing, allow other computers, then "
             "<b>Pair a computer…</b>. Type its Tailscale name and the code it shows."
         )
         intro.setWordWrap(True)
