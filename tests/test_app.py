@@ -203,7 +203,7 @@ def test_settings_has_update_and_icon_buttons_and_no_restart(window, pump_gui, m
 
     top_bar = [b.text() for b in window.findChildren(pump_gui.QPushButton)]
     assert "Restart App" not in top_bar
-    dialog = pump_gui.SettingsDialog(window)
+    dialog = window.settings_panel
     tabs = [dialog.tabview.tabText(i) for i in range(dialog.tabview.count())]
     assert "App" in tabs
     assert dialog.update_btn.text() == "Check for Updates"
@@ -226,7 +226,6 @@ def test_settings_has_update_and_icon_buttons_and_no_restart(window, pump_gui, m
 
     dialog.on_update_checked(None, "Couldn't reach GitHub. Check the internet connection.")
     assert "Couldn't reach GitHub" in dialog.update_status.text()
-    dialog.close()
 
 
 def test_version_shows_bottom_right_and_flags_an_old_version(window, pump_gui):
@@ -248,15 +247,18 @@ def test_version_shows_bottom_right_and_flags_an_old_version(window, pump_gui):
     assert "Couldn't check" in window.version_btn.toolTip()
 
 
-def test_clicking_the_version_opens_settings_on_the_app_tab(window, pump_gui, monkeypatch):
-    shown = []
-    monkeypatch.setattr(
-        pump_gui.SettingsDialog,
-        "exec",
-        lambda self: shown.append(self.tabview.tabText(self.tabview.currentIndex())),
-    )
+def test_clicking_the_version_opens_settings_on_the_app_tab(window, pump_gui):
     window.version_btn.click()
-    assert shown == ["App"]
+    panel = window.settings_panel
+    assert window.open_section_key == "settings" and not window.panel.isHidden()
+    assert panel.tabview.tabText(panel.tabview.currentIndex()) == "App"
+    window.settings_btn.click()  # the Settings button closes it again
+    assert window.open_section_key is None
+    window.settings_btn.click()
+    assert window.open_section_key == "settings"
+    tabs = [panel.tabview.tabText(i) for i in range(panel.tabview.count())]
+    assert tabs == ["Hardware", "App", "Remote", "Alerts", "Firmware", "Documentation"]
+    assert panel.isAncestorOf(window.scheduler.alerts_box)  # the phone alerts live in Settings
 
 
 def test_desktop_icon_is_made_on_first_launch_and_remembered(window, pump_gui, qapp, monkeypatch):
@@ -311,7 +313,7 @@ def test_copy_diagnostics_leaves_out_the_pump_address(window, pump_gui, qapp, mo
     window.config_data["ip"] = "192.0.2.10"
     window.pump_model = "REGLO ICC Digital"
 
-    dialog = pump_gui.SettingsDialog(window)
+    dialog = window.settings_panel
     assert dialog.log_folder_btn.text() == "Open Log Folder"
     assert dialog.copy_diag_btn.text() == "Copy Diagnostics"
     qapp.clipboard().clear()
@@ -326,7 +328,6 @@ def test_copy_diagnostics_leaves_out_the_pump_address(window, pump_gui, qapp, mo
     if len(node) >= 3:
         assert node not in text
     assert dialog.diag_status.text().startswith("Diagnostics copied.")
-    dialog.close()
 
 
 def test_open_log_folder(window, pump_gui, monkeypatch, tmp_path):
@@ -336,7 +337,7 @@ def test_open_log_folder(window, pump_gui, monkeypatch, tmp_path):
     opened = []
     monkeypatch.setattr(diagnostics, "open_folder", opened.append)
     monkeypatch.setattr(crash_log, "log_path", lambda: str(tmp_path / "logs" / "masterflex_pump.log"))
-    dialog = pump_gui.SettingsDialog(window)
+    dialog = window.settings_panel
     dialog.log_folder_btn.click()
     assert opened == [str(tmp_path / "logs")]
 
@@ -346,14 +347,13 @@ def test_open_log_folder(window, pump_gui, monkeypatch, tmp_path):
     monkeypatch.setattr(diagnostics, "open_folder", broken)
     dialog.log_folder_btn.click()
     assert "Couldn't open the log folder: There is no folder to open yet." in dialog.diag_status.text()
-    dialog.close()
 
 
 def test_check_for_updates_at_start_setting(window, pump_gui):
     from PyQt6.QtCore import QTimer
 
     assert window.check_updates_on_start()  # on by default
-    dialog = pump_gui.SettingsDialog(window)
+    dialog = window.settings_panel
     assert dialog.check_on_start_cb.text() == "Check for updates when the app starts"
     assert dialog.check_on_start_cb.isChecked()
 
@@ -364,19 +364,17 @@ def test_check_for_updates_at_start_setting(window, pump_gui):
     assert not window._update_timer.isActive()
     with open(window.config_file, encoding="utf-8") as f:
         assert __import__("json").load(f)["check_updates_on_start"] is False
-    dialog.close()
 
     again = pump_gui.MasterflexPumpGUI()  # read back from the settings file
     try:
         assert not again.check_updates_on_start()
-        assert not pump_gui.SettingsDialog(again).check_on_start_cb.isChecked()
+        assert not again.settings_panel.check_on_start_cb.isChecked()
     finally:
         again.timer.stop()
         again.close()
-    dialog = pump_gui.SettingsDialog(window)
+    dialog = window.settings_panel
     dialog.check_on_start_cb.setChecked(True)
     assert window.check_updates_on_start() and window._update_timer.isActive()
-    dialog.close()
 
 
 # --- Restart and the single-instance lock -------------------------------------------------
@@ -395,10 +393,9 @@ def test_restart_releases_the_lock_before_starting_the_new_copy(window, pump_gui
     # Update and Restart goes the same way.
     events.clear()
     monkeypatch.setattr(pump_gui.QMessageBox, "information", lambda *args: None)
-    dialog = pump_gui.SettingsDialog(window)
+    dialog = window.settings_panel
     dialog.on_update_done(True, "Updated to v9.9.9.")
     assert events == ["release", "start", "quit"]
-    dialog.close()
 
 
 # --- Window layout -----------------------------------------------------------------------
@@ -547,7 +544,7 @@ def test_settings_folder_restart_checks_the_pump_first(window, pump_gui, restart
     monkeypatch.setattr(
         pump_gui.QMessageBox, "question", lambda *args: pump_gui.QMessageBox.StandardButton.Yes
     )
-    dialog = pump_gui.SettingsDialog(window)
+    dialog = window.settings_panel
     use_default = next(b for b in dialog.findChildren(pump_gui.QPushButton) if b.text() == "Use Default")
 
     window.pump_running = True
@@ -559,17 +556,15 @@ def test_settings_folder_restart_checks_the_pump_first(window, pump_gui, restart
     restarts.clear()
     use_default.click()
     assert restarts == ["release", "start", "quit"]
-    dialog.close()
 
 
 def test_update_that_finishes_while_the_pump_runs_doesnt_restart(window, pump_gui, restarts):
-    dialog = pump_gui.SettingsDialog(window)
+    dialog = window.settings_panel
     window.pump_running = True
     dialog.on_update_done(True, "Updated to v9.9.9.")
     assert "start" not in restarts and "quit" not in restarts
     assert "Updated to v9.9.9." in dialog.update_status.text()
     assert "close and reopen the app" in dialog.update_status.text()
-    dialog.close()
 
 
 @pytest.mark.parametrize(
@@ -593,7 +588,7 @@ def test_failed_update_gives_the_button_back_and_says_why(
 
     monkeypatch.setattr(updates, "can_update", lambda root: "")
     monkeypatch.setattr(updates, "update_to", fake_update_to)
-    dialog = pump_gui.SettingsDialog(window)
+    dialog = window.settings_panel
     monkeypatch.setattr(dialog, "confirm", lambda *a: True)
     dialog.on_update_checked(updates.Release("9.0.0", "v9.0.0", "", updates.RELEASES_URL), "")
     assert not dialog.update_btn.isEnabled()  # while it runs
@@ -607,7 +602,6 @@ def test_failed_update_gives_the_button_back_and_says_why(
     assert expected in dialog.update_status.text()
     assert expected in restarts[-1]  # shown in a warning box too
     assert "start" not in restarts  # no restart after a failed update
-    dialog.close()
 
 
 # --- Safety: nothing looks sent when it isn't, and nothing stops the pump unasked ----------
@@ -770,7 +764,7 @@ def test_window_works_at_its_minimum_size(window, qapp, pump_gui):
     window.resize(window.minimumSize())
     window.show()
     qapp.processEvents()
-    for key in ("params", "setup"):  # a pump section, and a column run section (wide by default)
+    for key in ("control", "setup", "settings"):  # pump, column run (wide), settings
         window.open_section(key)
         qapp.processEvents()
         panel, main = window.panel, window.main_view
@@ -923,7 +917,7 @@ def test_auto_log_and_closed_sections_are_remembered(window, pump_gui):
         assert again.auto_log_cb.isChecked()
         boxes = {b.title_text: b for b in again.findChildren(pump_gui.CollapsibleBox)}
         assert not boxes["Metadata Tokens"].toggle_button.isChecked()
-        assert boxes["Connection"].plain and boxes["Connection"].content_area.isVisibleTo(boxes["Connection"])
+        assert boxes["Connection"].toggle_button.isChecked()
     finally:
         again.timer.stop()
         again.close()
@@ -947,18 +941,18 @@ def test_removing_a_token_asks_first(window, monkeypatch):
 def test_settings_window_saves_rpm_without_a_save_button(window, pump_gui):
     from PyQt6.QtCore import Qt
 
-    dialog = pump_gui.SettingsDialog(window)
-    assert not dialog.windowFlags() & Qt.WindowType.WindowStaysOnTopHint  # not over other apps
+    dialog = window.settings_panel
+    assert window.section_stack.indexOf(dialog) >= 0  # a section of the window, not a window
+    assert not dialog.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
     assert not hasattr(dialog, "save_btn") and not hasattr(dialog, "open_log_btn")
     dialog.rpm_spin.setValue(200)
     assert window.hardware_max_rpm == 200 and window.config_data["max_rpm"] == 200
-    dialog.close()
 
 
 def test_button_labels_say_what_they_do(window):
     window.config_data["use_icons"] = True
     window.update_button_styles()
-    assert window.discover_btn.text() == "🔍 Search"
+    assert window.discover_btn.text() == "🔍 Search" and window.settings_btn.text() == "⚙ Settings"
     assert "Settings" in window.settings_btn.toolTip() and "Hardware" not in window.settings_btn.toolTip()
     window.config_data["use_icons"] = False
     window.update_button_styles()

@@ -731,7 +731,8 @@ class SchedulerTab(QWidget):
         self.check_label = QLabel()
         self.check_label.setWordWrap(True)
         layout.addWidget(self.check_label)
-        layout.addWidget(self._build_alerts_box())
+        # The phone alerts are set up in the window's Settings (its Alerts tab shows this box).
+        self.alerts_box = self._build_alerts_box()
         layout.addStretch()
         return scroll
 

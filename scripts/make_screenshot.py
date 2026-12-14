@@ -75,7 +75,7 @@ def main():
     w.connect_btn.setText("Disconnect")
     w.update_control_states()
     w.input_data = fake_input()
-    w.open_section("params")
+    w.open_section("control")
     w.show()
     for _ in range(5):
         w.update_dashboard()
