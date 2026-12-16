@@ -36,6 +36,7 @@ Times are seconds since the epoch (``time.time()``). Plan times are hours after 
 No Qt here, so it can be tested on its own.
 """
 
+import copy
 import csv
 import io
 import json
@@ -56,6 +57,7 @@ DEFAULT_RESUME_MIN = 5.0  # a swap longer than this resumes the pump by itself
 DEFAULT_STAFFED = (8, 20)  # cartridge changes the app adds avoid the hours outside this
 STOP_ALARM_S = 20.0  # a stop that isn't a swap raises the alarm after this long
 SAME_VISIT_H = 0.5 / 60  # changes in the same minute are one visit
+SAME_SWAP_S = 120.0  # cartridges that went on within two minutes of each other: the same swap
 NIGHT_FROM, NIGHT_TO = 21, 7  # 21:00 to 07:00 counts as night
 EVENING_FROM = 18
 EPS = 1e-6
@@ -1323,6 +1325,162 @@ class Run:
             self.weigh = {"t": now, "columns": [c.id for c in self.columns if c.id in per_col]}
         if len(self.finished) >= len(self.columns):
             self.end(now, counter, who, "All columns finished: run ended.")
+
+    # -- a swap's real clock time --
+
+    def _prev_row(self, index):
+        """The row of the same column just before row ``index`` (the cartridge it replaced)."""
+        cid = self.rows[index]["column"]
+        return next((j for j in range(index - 1, -1, -1) if self.rows[j]["column"] == cid), None)
+
+    def swap_group(self, index):
+        """The swap that put on cartridge row ``index``: ``[(on, off), ...]``, one pair of row
+        indexes per column whose cartridge went on within two minutes of it. Empty for a
+        column's first cartridge (it went on when the run started)."""
+        t = self.rows[index]["start_t"]
+        group = []
+        for i, row in enumerate(self.rows):
+            if abs(row["start_t"] - t) <= SAME_SWAP_S:
+                j = self._prev_row(i)
+                if j is not None and self.rows[j]["end_t"] is not None:
+                    group.append((i, j))
+        return group
+
+    def fix_swap_time(self, now, index, off_t, on_t, column_ids=None, who="", late=False):
+        """Set the real clock times of the swap that put on row ``index``, when Start swap or
+        Done was pressed late (or later than the swap): the cartridges that came off end at
+        ``off_t`` and the new ones start at ``on_t``. ``column_ids`` keeps it to some of that
+        swap's columns. The pump counter values stay as they were read when the buttons were
+        pressed. Returns how many columns changed; raises EditError if the times don't fit."""
+        if not self.start:
+            raise EditError("The run hasn't started.")
+        if self.swap:
+            raise EditError("Finish the swap in progress first.")
+        if not 0 <= index < len(self.rows):
+            raise EditError("Pick the row of a cartridge that went on in that swap.")
+        group = self.swap_group(index)
+        if column_ids is not None:
+            group = [(i, j) for i, j in group if self.rows[i]["column"] in column_ids]
+        if not group:
+            raise EditError(
+                "That cartridge went on when the run started, not in a swap: there is no swap time to fix."
+            )
+        if on_t < off_t:
+            raise EditError("The new cartridges can't go on before the old ones came off.")
+        if on_t > now + 60:
+            raise EditError("That time hasn't come yet.")
+        cols = self.by_id()
+        for i, j in group:
+            new, old = self.rows[i], self.rows[j]
+            label = cols[new["column"]].label() if new["column"] in cols else new["column"]
+            if off_t <= old["start_t"]:
+                raise EditError(
+                    f"{label}: the cartridge that came off went on at {fmt_stamp(old['start_t'])}: "
+                    "pick a later time."
+                )
+            if new["end_t"] is not None and on_t >= new["end_t"]:
+                raise EditError(
+                    f"{label}: the new cartridge came off again at {fmt_stamp(new['end_t'])}: "
+                    "pick an earlier time."
+                )
+        was_off = self.rows[group[0][1]]["end_t"]
+        was_on = self.rows[group[0][0]]["start_t"]
+        if late:  # record_past_swap: no button was pressed, so nothing was recorded before
+            note = (
+                f"swap done without the buttons, recorded {fmt_stamp(now)}: off {fmt_stamp(off_t)}, "
+                f"on {fmt_stamp(on_t)}; pump counter as read then"
+            )
+        else:
+            note = (
+                f"swap time fixed ({fmt_stamp(now)}): off {fmt_stamp(off_t)}, on {fmt_stamp(on_t)}; "
+                f"recorded as {fmt_stamp(was_off)} / {fmt_stamp(was_on)}, pump counter as read then"
+            )
+        labels = []
+        for i, j in group:
+            new, old = self.rows[i], self.rows[j]
+            old["end_t"] = off_t
+            old["paused_min"] = self.paused_minutes(old["start_t"], off_t)
+            old["notes"] = f"{old['notes']}; {note}" if old["notes"] else note
+            new["start_t"] = on_t
+            if new["end_t"] is not None:
+                new["paused_min"] = self.paused_minutes(on_t, new["end_t"])
+            new["notes"] = f"{new['notes']}; {note}" if new["notes"] else note
+            cur = self.cursors.get(new["column"])
+            if cur is not None and self.open_row(new["column"]) is new:
+                cur["since"] = on_t
+            labels.append(cols[new["column"]].label() if new["column"] in cols else new["column"])
+        by = f" by {who}" if who else ""
+        if late:
+            text = (
+                f"Swap recorded afterwards ({', '.join(labels)}): off {fmt_stamp(off_t)}, "
+                f"on {fmt_stamp(on_t)}{by}."
+            )
+        else:
+            text = (
+                f"Swap recorded at {fmt_stamp(was_on)} ({', '.join(labels)}) set to off "
+                f"{fmt_stamp(off_t)}, on {fmt_stamp(on_t)}{by}."
+            )
+            self.log(now, f"Swap time fixed: {text}", kind="swap-time")
+        self.edits.append({"t": now, "text": text})
+        return len(group)
+
+    def record_past_swap(self, now, counter, off_t, on_t, who=""):
+        """A swap done without pressing Start swap and Done: record the visit due now as done,
+        the old cartridges off at ``off_t`` and the new ones on at ``on_t``. Nothing is sent to
+        the pump. Raises ValueError (EditError for times that don't fit) and then changes
+        nothing."""
+        if self.status != "running":
+            raise ValueError("No run is going.")
+        if self.swap or self.hold:
+            raise ValueError("A swap or a pause is already going.")
+        if on_t < off_t:
+            raise EditError("The new cartridges can't go on before the old ones came off.")
+        if on_t > now + 60:
+            raise EditError("That time hasn't come yet.")
+        changes = self.due_changes(now)
+        if not changes:
+            raise ValueError("Nothing is left to swap.")
+        for cid in {ch.column for ch in changes}:
+            row = self.open_row(cid)
+            if row is not None and off_t <= row["start_t"]:
+                raise EditError(
+                    f"{self.by_id()[cid].label()}: the cartridge on it went on at "
+                    f"{fmt_stamp(row['start_t'])}: pick a later time."
+                )
+        saved = (
+            copy.deepcopy(self.rows),
+            copy.deepcopy(self.cursors),
+            list(self.finished),
+            self.weigh,
+            self.status,
+            self.ended,
+        )
+        n_events = (len(self.events), len(self._new_events))
+        self.begin_swap(now, counter, who)
+        self.swap["paused_at"] = None
+        self.finish_swap(now, counter, who)
+        self.weigh = None
+        new = [i for i, r in enumerate(self.rows) if r["start_t"] == now and self._prev_row(i) is not None]
+        for r in self.rows:  # columns that finished in this swap: no new cartridge to fix
+            if r["end_t"] == now and not any(
+                x["column"] == r["column"] and x["start_t"] == now for x in self.rows
+            ):
+                r["end_t"] = off_t
+                r["paused_min"] = self.paused_minutes(r["start_t"], off_t)
+        try:
+            if new:
+                self.fix_swap_time(now, new[0], off_t, on_t, who=who, late=True)
+        except EditError:
+            self.rows, self.cursors, self.finished, self.weigh, self.status, self.ended = saved
+            del self.events[n_events[0] :]
+            del self._new_events[n_events[1] :]
+            raise
+        self.log(
+            now,
+            f"Swap recorded afterwards{' by ' + who if who else ''}: done {fmt_stamp(off_t)} to "
+            f"{fmt_stamp(on_t)}, without Start swap and Done.",
+            kind="swap-late",
+        )
 
     # -- pauses for something else --
 

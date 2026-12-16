@@ -63,6 +63,8 @@ COMMANDS = {
     "run.drop_swap": "Drop a swap",
     "run.add_swap": "Add a swap",
     "run.log_edit": "Edit the fraction log",
+    "run.fix_swap_time": "Fix a swap's time",
+    "run.swapped_earlier": "Record a swap done earlier",
     "run.start_swap": "Start the swap",
     "run.done": "Swap done",
     "run.cancel_swap": "Cancel the swap",
@@ -415,6 +417,20 @@ def _do(gui, sched, command, args):
         if not columns:
             raise CommandError("No columns sent.")
         return sched.add_swap(_number(args, "epoch", 0.0, 1e11), columns)
+    if command == "run.fix_swap_time":
+        try:
+            index = int(args.get("index"))
+        except (TypeError, ValueError):
+            raise CommandError("No row sent.") from None
+        columns = [str(c) for c in args.get("columns") or []] or None
+        off_t, on_t = _number(args, "off", 0.0, 1e11), _number(args, "on", 0.0, 1e11)
+        return sched.fix_swap_time(index, off_t, on_t, columns, _who(args))
+    if command == "run.swapped_earlier":
+        if run.swap or run.hold:
+            raise CommandError("A swap or a pause is already going.")
+        return sched.swapped_earlier(
+            _number(args, "off", 0.0, 1e11), _number(args, "on", 0.0, 1e11), _who(args)
+        )
     if command == "run.log_edit":
         try:
             index = int(args.get("index"))

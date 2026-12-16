@@ -193,6 +193,9 @@ pump address.
    the log and pings Discord. Then **weigh the outflow bottles** and type their masses in the bar
    (and the mass after emptying, if you emptied one): the log turns the mass gain into each
    cartridge's volume, corrected for the minutes the pump ran before the weighing.
+   Cartridges already changed without pressing the buttons? Press **Swapped earlier…** in the bar
+   and type when the old ones came off and the new ones went on: the log takes those times and the
+   pump isn't touched.
 5. **Pause for…** (Run) pauses the pump for something that isn't a swap (moving the inlet
    lines to another container, tightening a fitting): logged, no alarm, **Resume** in the bar, and it
    resumes by itself after the same 5 min.
@@ -204,7 +207,10 @@ pump address.
 7. **Column log.** One row per cartridge per column: its ID, fraction, start and end, minutes
    paused, estimated volume, the outflow bottle's mass at both ends and the volume from it, the
    pump's volume counter at both ends, cumulative bed volumes, who put it on and took it off,
-   and notes. Double-click a note or a bottle mass to type it.
+   and notes. Double-click a note or a bottle mass to type it. If Start swap or Done was pressed
+   late, click a cartridge that went on in that swap and press **Fix swap time…**: the old
+   cartridges' end and the new ones' start move to the times you type (for all the columns in that
+   swap, or only the ones you tick), with a note on both rows. The pump counter stays as it was read.
 
 **Phone alerts** (⚙ Settings → Alerts) go to Discord, to ntfy, or both: swap due soon (priority 3 on
 ntfy), due (4), a reminder every 15 min while it isn't done (5), a stop that isn't a swap (5), Done

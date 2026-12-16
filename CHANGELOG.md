@@ -7,6 +7,21 @@ the last, and changes that break existing settings or workflows bump the first.
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-15
+
+For swaps that happened at another time than the buttons were pressed.
+
+### Added
+- **Fix swap time…** (Column log): click a cartridge that went on in a swap and set when the old
+  cartridges really came off and the new ones went on. Both rows change, for every column in that
+  swap or only the ones ticked, and each gets a note with the times first recorded. Logged as an
+  edit with who did it. The pump counter at each end stays as it was read.
+- **Swapped earlier…** in the swap bar, beside Start swap: the cartridges were changed without
+  pressing Start swap and Done. Type when, and the visit is recorded as done at those times without
+  touching the pump. If anything doesn't fit, nothing changes.
+- Both work from a paired computer with Sharing set to control (`run.fix_swap_time`,
+  `run.swapped_earlier`).
+
 ## [2.6.0] - 2026-12-14
 
 ### Added
