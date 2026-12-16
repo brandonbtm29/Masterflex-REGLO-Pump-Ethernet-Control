@@ -228,6 +228,12 @@ class SwapBar(QFrame):
         self.start_btn = QPushButton("Start swap")
         self.start_btn.setStyleSheet(BIG_BUTTON)
         layout.addWidget(self.start_btn)
+        self.earlier_btn = QPushButton("Swapped earlier…")
+        self.earlier_btn.setToolTip(
+            "The cartridges were already changed without pressing Start swap and Done: "
+            "type when, and the log takes those times (the pump isn't touched)"
+        )
+        layout.addWidget(self.earlier_btn)
         self.done_btn = QPushButton("Done")
         self.done_btn.setStyleSheet(BIG_BUTTON)
         layout.addWidget(self.done_btn)
@@ -424,6 +430,64 @@ class _Signals(QObject):
     test_result = pyqtSignal(str, bool, str)  # channel, sent, problem: from the senders' threads
 
 
+class SwapTimesDialog(QDialog):
+    """When the old cartridges came off and the new ones went on, who did it, and (to fix a
+    recorded swap) which of its columns."""
+
+    def __init__(self, parent, title, text, off_t, on_t, earliest, latest, who_items, who="", columns=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        layout = QVBoxLayout(self)
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(label)
+        form = QGridLayout()
+        self.off = QDateTimeEdit(_qdt(off_t))
+        self.on = QDateTimeEdit(_qdt(on_t))
+        for n, (edit, what) in enumerate(
+            [(self.off, "Old cartridges came off"), (self.on, "New cartridges went on")]
+        ):
+            edit.setDisplayFormat("ddd d MMM yyyy HH:mm")
+            edit.setMinimumDateTime(_qdt(earliest))
+            edit.setMaximumDateTime(_qdt(latest))
+            form.addWidget(QLabel(what), n, 0)
+            form.addWidget(edit, n, 1)
+        self.who = QComboBox()
+        self.who.setEditable(True)
+        self.who.addItems(who_items)
+        self.who.setCurrentText(who)
+        self.who.lineEdit().setPlaceholderText("Your name")
+        form.addWidget(QLabel("Who"), 2, 0)
+        form.addWidget(self.who, 2, 1)
+        layout.addLayout(form)
+        self.boxes = []
+        for cid, text in columns or []:
+            box = QCheckBox(text)
+            box.setChecked(True)
+            box.column_id = cid
+            self.boxes.append(box)
+            layout.addWidget(box)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def times(self):
+        return (
+            float(self.off.dateTime().toSecsSinceEpoch()),
+            float(self.on.dateTime().toSecsSinceEpoch()),
+        )
+
+    def chosen(self):
+        return [b.column_id for b in self.boxes if b.isChecked()]
+
+    def who_text(self):
+        return self.who.currentText().strip()
+
+
 class WhenDialog(QDialog):
     """Pick a time (and, for Add swap, which columns)."""
 
@@ -508,6 +572,7 @@ class SchedulerTab(QWidget):
         self._signals.test_result.connect(self._test_result)
         self.bar = SwapBar()
         self.bar.start_btn.clicked.connect(lambda: self.start_swap())
+        self.bar.earlier_btn.clicked.connect(lambda: self.cmd_swapped_earlier())
         self.bar.done_btn.clicked.connect(lambda: self._bar_done())
         self.bar.cancel_btn.clicked.connect(lambda: self.cancel_swap())
         self.bar.save_bottles_btn.clicked.connect(lambda: self.save_bottles())
@@ -884,9 +949,10 @@ class SchedulerTab(QWidget):
         layout.setContentsMargins(0, 4, 0, 0)
         layout.addWidget(
             QLabel(
-                "One row per cartridge per column. Double-click Notes or a bottle mass to type it. The whole "
-                "log is in fraction_log.csv in the run folder, with the pump counter at both ends of each "
-                "cartridge."
+                "One row per cartridge per column. Double-click Notes or a bottle mass to type it. If Start "
+                "swap or Done was pressed late, click a cartridge that went on in that swap and press Fix "
+                "swap time. The whole log is in fraction_log.csv in the run folder, with the pump counter "
+                "at both ends of each cartridge."
             )
         )
         self.log_table = _table(LOG_SHOWN)
@@ -896,6 +962,13 @@ class SchedulerTab(QWidget):
         self.log_table.itemChanged.connect(self._log_edited)
         layout.addWidget(self.log_table, 1)
         buttons = QHBoxLayout()
+        self.fix_time_btn = QPushButton("Fix swap time…")
+        self.fix_time_btn.setToolTip(
+            "The swap that put on the selected cartridge: set when the old cartridges really came off "
+            "and the new ones went on"
+        )
+        self.fix_time_btn.clicked.connect(lambda: self.cmd_fix_swap_time())
+        buttons.addWidget(self.fix_time_btn)
         buttons.addStretch()
         self.open_log_btn = QPushButton("Open fraction_log.csv")
         self.open_log_btn.clicked.connect(lambda: self.open_folder("fraction_log.csv"))
@@ -1693,6 +1766,7 @@ class SchedulerTab(QWidget):
         bar.label.setText("<br>".join(lines))
         swapping = state in ("swap", "hold")
         bar.start_btn.setVisible(state in ("soon", "due"))
+        bar.earlier_btn.setVisible(state in ("soon", "due"))
         bar.done_btn.setVisible(swapping)
         bar.cancel_btn.setVisible(state == "swap")
         bar.who.setVisible(state in ("soon", "due", "swap"))
@@ -2193,6 +2267,139 @@ class SchedulerTab(QWidget):
             except OSError as e:
                 self._warn("Export calendar", str(e))
 
+    # --- a swap's real clock time ------------------------------------------------------------
+
+    def cmd_fix_swap_time(self):
+        run = self.run
+        if not run.start or getattr(run, "mirror_waiting", False):
+            return
+        item = self.log_table.currentItem()
+        index = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if index is None or not 0 <= index < len(run.rows):
+            self._warn("Fix swap time", "Click the row of a cartridge that went on in that swap first.")
+            return
+        group = run.swap_group(index)
+        if not group:
+            self._warn(
+                "Fix swap time",
+                "That cartridge went on when the run started, not in a swap: there is no swap time to fix.",
+            )
+            return
+        cols = run.by_id()
+        choices = []
+        for i, j in group:
+            new, old = run.rows[i], run.rows[j]
+            col = cols.get(new["column"])
+            label = col.label() if col else new["column"]
+            choices.append(
+                (new["column"], f"{label}: {old.get('cart_id', '')} off, {new.get('cart_id', '')} on")
+            )
+        off_t = run.rows[group[0][1]]["end_t"]
+        on_t = run.rows[group[0][0]]["start_t"]
+        earliest = max(run.rows[j]["start_t"] for _, j in group) + 60
+        now = self.clock()
+        text = (
+            f"The swap recorded at {colrun.fmt_stamp(on_t)}. Set when it really happened: the old "
+            "cartridges' end and the new ones' start change in the log (the pump counter stays as it "
+            "was read). Notion's Actual on and Actual off are still the record for volumes."
+        )
+        dialog = SwapTimesDialog(
+            self,
+            "Fix swap time",
+            text,
+            off_t,
+            on_t,
+            earliest,
+            max(now, on_t),
+            self._who_items(),
+            self._config().get("column_run_last_who", ""),
+            choices,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        off, on = dialog.times()
+        self.fix_swap_time(index, off, on, dialog.chosen(), dialog.who_text())
+
+    def fix_swap_time(self, index, off_t, on_t, column_ids=None, who=""):
+        """Set the clock times of the swap that put on fraction-log row ``index``."""
+        if self.mirror is not None:
+            self._send(
+                "run.fix_swap_time",
+                {"index": index, "off": off_t, "on": on_t, "columns": list(column_ids or []), "who": who},
+            )
+            return True
+        try:
+            n = self.run.fix_swap_time(self.clock(), index, off_t, on_t, column_ids or None, who)
+        except colrun.EditError as e:
+            self._warn("Fix swap time", str(e))
+            return False
+        self.host.log_msg(f"Column run: swap time fixed on {n} column(s).")
+        self._save()
+        self.refresh()
+        return True
+
+    def cmd_swapped_earlier(self):
+        run = self.run
+        if not self._live() or run.swap or run.hold:
+            return
+        now = self.clock()
+        visit, due, state = run.visit_due(now) if self.mirror is None else (run.next_visit(), None, None)
+        if visit is None:
+            return
+        due = due if due is not None else run.at(visit.time_h)
+        starts = [r["start_t"] for c in visit.columns() for r in [run.open_row(c)] if r is not None]
+        earliest = (max(starts) if starts else run.start) + 60
+        when = min(max(due, earliest), now)
+        text = (
+            "These cartridges were changed without pressing Start swap and Done:\n"
+            + colrun.visit_text(visit, run.by_id(), sep="\n")
+            + "\n\nType when the old ones came off and the new ones went on. The log takes those times; "
+            "the pump isn't touched."
+        )
+        dialog = SwapTimesDialog(
+            self,
+            "Swapped earlier",
+            text,
+            when,
+            when,
+            earliest,
+            now,
+            self._who_items(),
+            self.bar.who.currentText() or self._config().get("column_run_last_who", ""),
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        off, on = dialog.times()
+        self.swapped_earlier(off, on, dialog.who_text())
+
+    def swapped_earlier(self, off_t, on_t, who=""):
+        """Record the swap due now as done between ``off_t`` and ``on_t`` (no button was pressed)."""
+        run = self.run
+        if self.mirror is not None:
+            self._send("run.swapped_earlier", {"off": off_t, "on": on_t, "who": who})
+            return True
+        now = self.clock()
+        finished = set(run.finished)
+        if run.weigh:
+            run.skip_bottles(now)
+        try:
+            run.record_past_swap(now, self._counter(), off_t, on_t, who)
+        except ValueError as e:
+            self._warn("Swapped earlier", str(e))
+            return False
+        if who:
+            self._config()["column_run_last_who"] = who
+        for col in run.columns:
+            if col.id in run.finished and col.id not in finished:
+                self._alert("run", f"Column {col.label()} finished")
+        if run.status == "ended":
+            self._alert("run", f"Column run ended: {run.name}", "All columns finished.")
+        self.host.log_msg("Column run: a swap done earlier was recorded.")
+        self._save()
+        self._update_bar(self.clock())
+        self.refresh()
+        return True
+
     # --- log notes ------------------------------------------------------------------------------
 
     def _log_edited(self, item):
@@ -2595,8 +2802,7 @@ class SchedulerTab(QWidget):
                 index = len(rows) - 1 - r
                 for c, key in enumerate(LOG_SHOWN):
                     item = _item(row.get(key, ""), editable=key in LOG_EDITABLE)
-                    if key in LOG_EDITABLE:
-                        item.setData(Qt.ItemDataRole.UserRole, index)
+                    item.setData(Qt.ItemDataRole.UserRole, index)
                     table.setItem(r, c, item)
         finally:
             self._refreshing = False

@@ -169,6 +169,28 @@ def test_a_swap_in_remote_mode(sched):
     assert window.config_data["column_run_last_who"] == "AB"
 
 
+def test_swapped_earlier_then_fix_swap_time(sched):
+    window, _, tab = sched
+    start(tab)
+    window.output_data[0] = 1  # the pump is running on the app's command
+    tab.clock.t = T0 + 3 * H + 40 * 60
+    tab.tick(tab.clock.t)
+    assert "Swap due now" in tab.bar.label.text() and not tab.bar.earlier_btn.isHidden()
+    assert tab.swapped_earlier(T0 + 3 * H + 60, T0 + 3 * H + 120, "AB")
+    assert run_bit(window)  # the pump wasn't touched
+    run = tab.run
+    g02 = run.open_row("3")
+    assert g02["fraction"] == "G02" and g02["start_t"] == T0 + 3 * H + 120
+    assert tab.bar.isHidden() or "Swap due now" not in tab.bar.label.text()
+    assert window.config_data["column_run_last_who"] == "AB"
+    # Fix it again from the log.
+    assert tab.fix_swap_time(run.rows.index(g02), T0 + 3 * H + 30, T0 + 3 * H + 90, None, "BM")
+    assert g02["start_t"] == T0 + 3 * H + 90 and run.open_row("4")["start_t"] == T0 + 3 * H + 90
+    # Times that don't fit: a warning, nothing changed.
+    assert not tab.fix_swap_time(run.rows.index(g02), T0 + 3 * H, T0 + 9 * H, None, "BM")
+    assert g02["start_t"] == T0 + 3 * H + 90
+
+
 def test_done_not_pressed_resumes_by_itself(sched):
     window, _, tab = sched
     start(tab)

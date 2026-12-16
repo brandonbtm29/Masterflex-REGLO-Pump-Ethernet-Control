@@ -292,6 +292,54 @@ def test_a_swap_in_remote_mode_closes_and_opens_cartridges():
     assert rows[("CR3", "G01")]["Pump counter change"] == "45.000"
 
 
+def test_a_swap_pressed_late_gets_its_real_time():
+    run = started()
+    t = MONDAY + 3 * H
+    run.begin_swap(t + H, 45.0, who="AB")  # the buttons were pressed an hour after the swap
+    run.finish_swap(t + H + 20, 46.0)
+    i = next(i for i, r in enumerate(run.rows) if r["column"] == "CR3" and r["fraction"] == "G02")
+    assert sorted(run.rows[k]["column"] for k, _ in run.swap_group(i)) == ["CR3", "CR4"]
+    first = next(i for i, r in enumerate(run.rows) if r["column"] == "CR1")
+    with pytest.raises(colrun.EditError, match="went on when the run started"):
+        run.fix_swap_time(t + 2 * H, first, t, t)
+    with pytest.raises(colrun.EditError, match="pick a later time"):
+        run.fix_swap_time(t + 2 * H, i, MONDAY - 60, t)
+    with pytest.raises(colrun.EditError, match="can't go on before"):
+        run.fix_swap_time(t + 2 * H, i, t, t - 60)
+    with pytest.raises(colrun.EditError, match="hasn't come yet"):
+        run.fix_swap_time(t + 2 * H, i, t, t + 3 * H)
+    assert run.fix_swap_time(t + 2 * H, i, t + 60, t + 180, who="BM") == 2
+    for cid in ("CR3", "CR4"):
+        g01, g02 = [r for r in run.rows if r["column"] == cid]
+        assert g01["end_t"] == t + 60 and g02["start_t"] == t + 180
+        assert g01["counter_end"] == 45.0 and "swap time fixed" in g02["notes"]
+        assert run.cursors[cid]["since"] == t + 180
+    assert run.open_row("CR1")["start_t"] == MONDAY  # the carbons weren't in that swap
+    assert "by BM" in run.edits[-1]["text"]
+    assert any(text.startswith("Swap time fixed") for _, text in run.events)
+    rows = {(r["Column"], r["Fraction"]): r for r in run.log_rows(now=t + 2 * H)}
+    assert rows[("CR3", "G01")]["Hours"] == f"{(3 * H + 60) / 3600:.3f}"
+
+
+def test_a_swap_done_without_the_buttons_is_recorded_afterwards():
+    run = started()
+    t = MONDAY + 3 * H
+    pump(run, t + 30 * 60, counter=50.0)
+    run.record_past_swap(t + 30 * 60, 50.0, t + 120, t + 180, who="AB")
+    for cid in ("CR3", "CR4"):
+        g01, g02 = [r for r in run.rows if r["column"] == cid]
+        assert g01["end_t"] == t + 120 and g02["start_t"] == t + 180 and g02["placed_by"] == "AB"
+    assert run.swap is None and run.weigh is None
+    assert run.next_visit().time_h == 6
+    assert any("Swap recorded afterwards" in text for _, text in run.events)
+    assert "without the buttons" in g02["notes"] and "fixed" not in g02["notes"]
+    # Times that don't fit change nothing.
+    before = json.dumps(run.to_dict(), sort_keys=True)
+    with pytest.raises(colrun.EditError):
+        run.record_past_swap(t + 4 * H, 50.0, t, t + 60)
+    assert json.dumps(run.to_dict(), sort_keys=True) == before
+
+
 def test_a_swap_early_does_the_next_visit():
     run = started()
     run.begin_swap(MONDAY + 2.9 * H, 0)
